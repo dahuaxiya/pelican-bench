@@ -379,12 +379,16 @@
     const count = state.run?.retryable_errors || 0;
     const retry = state.run?.retry;
     const running = Boolean(retry && ['running', 'stopping'].includes(state.run.status));
+    const missing = state.run?.unexecuted_count || 0;
+    node('iq-resume').hidden = !missing || ['running', 'stopping'].includes(state.run?.status);
+    node('iq-resume').disabled = state.busy || state.submitting;
+    node('iq-resume').textContent = '继续未执行项（' + missing + '）';
     node('iq-retry').hidden = !count && !running && !state.retrySubmitting;
     node('iq-retry').disabled = state.busy || state.submitting || state.retrySubmitting ||
       ['running', 'stopping'].includes(state.run?.status);
     node('iq-retry').setAttribute('aria-busy', String(state.retrySubmitting || running));
     node('iq-retry').querySelector('span').textContent = state.retrySubmitting ? '正在提交重试…' :
-      running ? '重试中（' + retry.done + ' / ' + retry.count + '）' : '重试接口失败（' + count + '）';
+      running ? (retry.trigger === 'resume' ? '续跑中' : '重试中') + '（' + retry.done + ' / ' + retry.count + '）' : '重试失败或取消项（' + count + '）';
     retryFeedback();
   }
 
@@ -396,11 +400,15 @@
     const run = state.run; const retry = run?.retry;
     const confirm = state.retryConfirmation;
     const validConfirm = confirm && confirm.runId === run?.run_id && !state.busy &&
-      !['running', 'stopping'].includes(run?.status) && run.retryable_errors;
+      !['running', 'stopping'].includes(run?.status) && (confirm.resume ? run.unexecuted_count : run.retryable_errors);
     node('iq-retry-confirm').hidden = !validConfirm;
     if (validConfirm) {
-      node('iq-retry-confirm-description').textContent = '仅重试 ' + run.retryable_errors +
-        ' 项接口失败，结果写回当前评测，不新建任务。仍失败时自动再试至多 3 次，会消耗模型额度或产生费用。';
+      node('iq-retry-confirm-title').textContent = confirm.resume ? '继续本次评测' : '重试失败或取消项';
+      node('iq-retry-confirm-submit').textContent = confirm.resume ? '确认续跑' : '确认重试';
+      node('iq-retry-confirm-description').textContent = confirm.resume ?
+        '保留已有的 ' + run.done + ' 条记录，按原配置补跑 ' + run.unexecuted_count + ' 项，会消耗模型额度或产生费用。' +
+          (['interrupted', 'failed'].includes(run.status) ? '上次异常中断时，尚未保存结果的请求可能已经计费。' : '') :
+        '将重试 ' + run.retryable_errors + ' 项取消或接口失败的请求。仍失败时自动再试至多 3 次，会消耗模型额度或产生费用。';
     } else if (confirm && !state.retrySubmitting) {
       // 确认期间后台状态或历史选择已变化，不能把旧确认用于另一轮任务。
       state.retryConfirmation = null;
@@ -419,6 +427,7 @@
       if (retry.trigger === 'automatic') {
         title += ' · 自动重试 ' + retry.auto_round + ' / ' + retry.auto_max_rounds;
       }
+      if (retry.trigger === 'resume') title = active ? (run.status === 'stopping' ? '正在停止续跑' : '正在续跑') : '本次续跑已结束';
       title += ' · ' + retry.done + ' / ' + retry.count + ' 项';
       description = '已用 ' + seconds + ' 秒 · 保留 ' + retry.retained + ' 个原回答。';
       if (active) {
@@ -429,8 +438,8 @@
           (retry.done === 0 ? ' 正在等待模型返回；' : ' 其余请求仍在进行；') +
           '单项总时限 ' + run.options.timeout_seconds + ' 秒。';
       } else {
-        description += ' 当前记录仍有 ' + (run.retryable_errors || 0) + ' 项接口失败。';
-        if (run.status === 'completed' && run.retryable_errors && run.auto_retry?.round >= run.auto_retry?.max_rounds) {
+        description += ' 未执行 ' + (run.unexecuted_count || 0) + ' 项，已取消或接口失败 ' + (run.retryable_errors || 0) + ' 项。';
+        if (run.status === 'completed' && run.retryable_errors && run.auto_retry?.max_rounds > 0 && run.auto_retry.round >= run.auto_retry.max_rounds) {
           description += ' 已达自动重试上限 ' + run.auto_retry.max_rounds + ' 次，可手动重试。';
         }
       }
@@ -458,7 +467,7 @@
     const ended = items.filter(item => !['queued', 'running', 'unknown'].includes(item.status)).length;
     node('iq-retry-items-title').textContent = retry.trigger === 'automatic' ?
       '自动重试 ' + retry.auto_round + ' / ' + retry.auto_max_rounds + ' 明细' :
-      (retry.round ? '第 ' + retry.round + ' 轮' : '本轮') + '重试明细';
+      retry.trigger === 'resume' ? '本轮续跑明细' : (retry.round ? '第 ' + retry.round + ' 轮' : '本轮') + '重试明细';
     // 结束后的旧快照可能缺少逐项收尾事件，不能仍把这些项统计成在途请求。
     node('iq-retry-items-count').textContent = active ?
       '请求中 ' + running + ' · 排队 ' + queued + ' · 已结束 ' + ended + ' / ' + items.length :
@@ -608,7 +617,7 @@
     node('iq-active-run').hidden = !state.active;
     if (state.active) {
       node('iq-active-run').textContent = state.active.retry ?
-        '接口失败重试中 · ' + state.active.retry.done + ' / ' + state.active.retry.count + ' 项 · 查看进度' :
+        (state.active.retry.trigger === 'resume' ? '续跑中 · ' : '失败项重试中 · ') + state.active.retry.done + ' / ' + state.active.retry.count + ' 项 · 查看进度' :
         'IQ 评测运行中 · 查看当前进度';
     }
     const selected = state.run ? state.run.run_id : (state.active ? state.active.run_id : (data.runs[0] || {}).run_id);
@@ -617,7 +626,7 @@
     node('iq-history').replaceChildren();
     data.runs.forEach(run => {
       const option = element('option', new Date(run.started_at * 1000).toLocaleString() + ' · ' + (run.suite.name || run.suite.count + '题') +
-        (run.retry ? ' · 失败项重试' : '') + ' · ' + labels[run.status]);
+        (run.retry?.trigger === 'resume' ? ' · 续跑' : run.retry ? ' · 失败项重试' : '') + ' · ' + labels[run.status]);
       option.value = run.run_id; node('iq-history').append(option);
     });
     if (!data.runs.length) {
@@ -660,7 +669,7 @@
       node('iq-status').textContent += ' · Kimi：默认推理，超时按单题总时限，API 温度及输出上限不适用';
     }
     if (run.retry) {
-      node('iq-status').textContent += ' · 本次重试 ' + run.retry.done + ' / ' + run.retry.count + ' 项 · 保留 ' + run.retry.retained + ' 个回答';
+      node('iq-status').textContent += (run.retry.trigger === 'resume' ? ' · 本次续跑 ' : ' · 本次重试 ') + run.retry.done + ' / ' + run.retry.count + ' 项 · 保留 ' + run.retry.retained + ' 条原记录';
     }
     if (run.auto_retry) {
       node('iq-status').textContent += ' · 自动重试 ' + run.auto_retry.round + ' / ' + run.auto_retry.max_rounds + ' 轮';
@@ -699,7 +708,7 @@
     node('iq-progress').hidden = false;
     node('iq-progress').max = run.retry ? run.retry.count : run.total;
     node('iq-progress').value = run.retry ? run.retry.done : run.done;
-    node('iq-progress').setAttribute('aria-label', run.retry ? '重试进度' : '评测进度');
+    node('iq-progress').setAttribute('aria-label', run.retry?.trigger === 'resume' ? '续跑进度' : run.retry ? '重试进度' : '评测进度');
     if (inReview && !['running', 'stopping'].includes(run.status)) {
       node('iq-progress').max = Math.max(1, auto.total);
       node('iq-progress').value = auto.done;
@@ -1037,12 +1046,14 @@
     finally { state.submitting = false; plan(); }
   }
 
-  /** 点击后立即展示页面内确认；不依赖嵌入式浏览器是否允许原生 confirm 对话框。 */
-  function retryFailed() {
+  /** 展示当前操作的请求量，确认前不会提交。
+   * @param resume 为真时只选取缺少结果的位置。
+   */
+  function retryFailed(resume = false) {
     const source = state.run;
-    if (!source?.retryable_errors || state.busy || state.submitting || state.retrySubmitting ||
+    if (!(resume ? source?.unexecuted_count : source?.retryable_errors) || state.busy || state.submitting || state.retrySubmitting ||
         ['running', 'stopping'].includes(source.status)) { return; }
-    state.retryConfirmation = { runId: source.run_id }; state.retryNotice = null;
+    state.retryConfirmation = { runId: source.run_id, resume }; state.retryNotice = null;
     retryFeedback();
     node('iq-retry-confirm').scrollIntoView({ block: 'nearest' });
     node('iq-retry-confirm-submit').focus({ preventScroll: true });
@@ -1055,18 +1066,22 @@
    */
   async function submitRetry() {
     const source = state.run;
-    if (state.retryConfirmation?.runId !== source?.run_id || !source?.retryable_errors ||
+    const resume = Boolean(state.retryConfirmation?.resume);
+    const count = resume ? source?.unexecuted_count : source?.retryable_errors;
+    if (state.retryConfirmation?.runId !== source?.run_id || !count ||
         state.busy || state.submitting || state.retrySubmitting || ['running', 'stopping'].includes(source.status)) { return; }
     state.retryConfirmation = null;
-    if (!state.retryPending || state.retryPending.source !== source.run_id) {
-      state.retryPending = { source: source.run_id, id: crypto.randomUUID().replaceAll('-', '') };
+    if (!state.retryPending || state.retryPending.source !== source.run_id || state.retryPending.resume !== resume) {
+      state.retryPending = { source: source.run_id, resume, id: crypto.randomUUID().replaceAll('-', '') };
     }
-    state.retryNotice = { runId: source.run_id, kind: 'submitting', title: '正在提交原地重试…',
-      description: '正在提交 ' + source.retryable_errors + ' 项接口失败，请稍候。' };
+    state.retryNotice = { runId: source.run_id, kind: 'submitting', title: resume ? '正在提交续跑…' : '正在提交原地重试…',
+      description: '本次提交 ' + count + ' 项。' };
     state.retrySubmitting = true; state.submitting = true; plan(); error('');
     let accepted = false;
     try {
-      const run = await request('/api/iq/retry', { run_id: source.run_id, request_id: state.retryPending.id });
+      const payload = { run_id: source.run_id, request_id: state.retryPending.id };
+      if (resume) payload.scope = 'unexecuted';
+      const run = await request('/api/iq/retry', payload);
       accepted = true; state.retryPending = null; state.retryNotice = null; state.retrySubmitting = false;
       // 直接显示提交响应，不再等第二次 GET；在途轮询必须失效，不能用旧完成状态覆盖它。
       ++state.runRequest; clearTimeout(state.timer);
@@ -1084,9 +1099,10 @@
 
   /** 取消页面内确认只关闭提示，不停止后台任务，也不发送收费请求。 */
   function cancelRetryConfirmation() {
+    const resume = state.retryConfirmation?.resume;
     state.retryConfirmation = null;
-    state.retryNotice = { runId: state.run?.run_id, kind: 'cancelled', title: '已取消本次重试', description: '没有提交新的请求。' };
-    retryFeedback(); node('iq-retry').focus({ preventScroll: true });
+    state.retryNotice = { runId: state.run?.run_id, kind: 'cancelled', title: resume ? '已取消本次续跑' : '已取消本次重试', description: '没有提交新的请求。' };
+    retryFeedback(); node(resume ? 'iq-resume' : 'iq-retry').focus({ preventScroll: true });
   }
 
   /**
@@ -1285,7 +1301,8 @@
     // 只切换呈现；保留当前页和筛选，也不重新请求或启动任何评测。
     renderRanking();
   }));
-  node('iq-retry').addEventListener('click', retryFailed);
+  node('iq-retry').addEventListener('click', () => retryFailed());
+  node('iq-resume').addEventListener('click', () => retryFailed(true));
   node('iq-review-retry').addEventListener('click', confirmReviewRetry);
   node('iq-review-retry-submit').addEventListener('click', submitReviewRetry);
   node('iq-review-retry-cancel').addEventListener('click', cancelReviewRetry);

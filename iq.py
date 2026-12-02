@@ -257,7 +257,10 @@ class Run:
             import iq_review
             iq_review.annotate(result, review_snapshot)
         _annotate_retry_progress(result)
-        result["retryable_errors"] = sum(r["status"] == "service_error" and not r["response_ok"] for r in result["results"])
+        result["unexecuted_count"] = max(0, result["total"] - len(result["results"]))
+        result["retryable_errors"] = sum(r["status"] == "cancelled" or
+                                         (r["status"] == "service_error" and not r["response_ok"])
+                                         for r in result["results"])
         if result.get("retry") and result["retry"].get("mode") != "in_place":
             targets = {tuple(cell) for cell in result["retry"]["targets"]}
             result["retry"]["done"] = sum(_cell(r) in targets for r in result["results"])
@@ -358,7 +361,7 @@ def _cell(row: dict[str, Any]) -> tuple:
 def _editable_data(snapshot: dict[str, Any]) -> dict[str, Any]:
     """剥离查询时计算的评分摘要；编辑副本，不把派生字段重新写入原始结果。"""
     data = copy.deepcopy(snapshot)
-    for key in ("summary", "normalization_version", "review_version", "retryable_errors", "auto_review"):
+    for key in ("summary", "normalization_version", "review_version", "retryable_errors", "unexecuted_count", "auto_review"):
         data.pop(key, None)
     for row in data["results"]:
         row.pop("normalized", None)
@@ -369,16 +372,17 @@ def _editable_data(snapshot: dict[str, Any]) -> dict[str, Any]:
 def retry_failed(cfg: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
     """在原批次中显式重试接口失败项，原 ID、题目和其他回答保持不变。
 
-    本次显式请求完成后仍有接口失败时，另有最多三轮自动重试；重复请求 ID
-    只读取已有执行，不能重置自动重试额度。
+    scope 为 unexecuted 时只追加原计划中没有记录的位置。普通失败项重试最多自动再试三轮。
 
     Args:
         cfg: 当前连接凭据；站点端点必须与原批次一致，不能借重试悄悄切换渠道。
-        request: 只允许 run_id 和新的 request_id，不接受预算、题目、答案或筛选条件。
+        request: 原批次、幂等请求 ID 和可选的 unexecuted 范围。由服务端计算目标。
     Returns:
         原批次摘要。request_id 标识一次重试操作，跨重启幂等，不是新的评测 ID。
     """
-    if not isinstance(request, dict) or set(request) != {"run_id", "request_id"}:
+    resume = isinstance(request, dict) and request.get("scope") == "unexecuted"
+    allowed = {"run_id", "request_id", "scope"} if resume else {"run_id", "request_id"}
+    if not isinstance(request, dict) or set(request) != allowed:
         raise ValueError("重试只接受原评测 ID 和请求 ID，不能修改题目或参数")
     source_id, request_id = request["run_id"], request["request_id"]
     _path(source_id)
@@ -392,6 +396,8 @@ def retry_failed(cfg: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]
         source_id = source["run_id"]  # 兼容已合并旧重试记录的链接，始终操作原批次。
         rounds = [source.get("retry", {}), *source.get("retry_history", [])]
         if any(r.get("request_id") == request_id for r in rounds):
+            if any((r.get("trigger") == "resume") != resume for r in rounds if r.get("request_id") == request_id):
+                raise ValueError("同一请求 ID 不能用于不同操作")
             return Run({}, _editable_data(source)).snapshot()
         if os.path.isfile(_path(request_id)):
             raise ValueError("请求 ID 已被其他评测使用")
@@ -403,22 +409,29 @@ def retry_failed(cfg: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]
             raise ValueError("请等原评测结束后再重试")
         if any(run.data["status"] in ("running", "stopping") for run in _RUNS.values()):
             raise ValueError("已有 IQ 评测在运行，请等待完成或先停止")
-        failed = [r for r in source["results"] if r["status"] == "service_error" and not r["response_ok"]]
-        if not failed:
-            raise ValueError("没有可以重试的接口失败项")
         if iq_tasks.manifest(source["suite"]["id"])["grader_version"] != source["suite"].get("grader_version"):
             raise ValueError("原评分器版本已变更，不能将新旧评分合并，请新建评测")
-        targets = {_cell(r) for r in failed}
-        if len({_cell(r) for r in source["results"]}) != len(source["results"]):
+        recorded = {_cell(r) for r in source["results"]}
+        if len(recorded) != len(source["results"]):
             raise ValueError("原评测存在重复结果，不能自动重试")
         configs = copy.deepcopy(source["configurations"])
         planned = {(c["site"], c["model"], q["id"], repeat) for c in configs for q in source["questions"]
                    for repeat in range(1, source["options"]["repeats"] + 1)}
-        if not targets <= planned:
-            raise ValueError("失败项与原题目计划不一致，不能自动重试")
+        if not recorded <= planned or len(planned) != source["total"]:
+            raise ValueError("结果与原题目计划不一致，无法继续")
+        if resume:
+            # 任何已落盘的状态都占用原位置；即使答错、接口失败或取消也不能在续跑时重发。
+            categories = {q["id"]: q["category"] for q in source["questions"]}
+            targets = [dict(site=site, model=model, question_id=question, repeat=repeat, category=categories[question])
+                       for site, model, question, repeat in sorted(planned - recorded)]
+        else:
+            targets = [r for r in source["results"] if r["status"] == "cancelled" or
+                       (r["status"] == "service_error" and not r["response_ok"])]
+        if not targets:
+            raise ValueError("没有未执行项" if resume else "没有可以重试的未完成项（已取消或接口失败）")
         executions = []
         for selected in configs:
-            errors = [r for r in failed if (r["site"], r["model"]) == (selected["site"], selected["model"])]
+            errors = [r for r in targets if (r["site"], r["model"]) == (selected["site"], selected["model"])]
             if not errors:
                 continue
             site = next((s for s in cfg["sites"] if s["name"] == selected["site"]), None)
@@ -430,8 +443,9 @@ def retry_failed(cfg: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]
                 executions.append({"site": selected["site"], "model": selected["model"],
                                    "execution": channel.execution(selected["model"])})
         data = _editable_data(source)
-        data["auto_retry"] = {"max_rounds": len(AUTO_RETRY_DELAYS), "round": 0}
-        _prepare_retry(data, failed, request_id, executions)
+        # 续跑授权仅覆盖缺失位置；不能在收尾时顺带重发历史接口失败项。
+        data["auto_retry"] = {"max_rounds": 0 if resume else len(AUTO_RETRY_DELAYS), "round": 0}
+        _prepare_retry(data, targets, request_id, executions, resume=resume)
         run = Run(copy.deepcopy(cfg), data)
         run.save()
         _RUNS[source_id] = run
@@ -440,7 +454,7 @@ def retry_failed(cfg: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]
 
 
 def _prepare_retry(data: dict[str, Any], failed: list[dict[str, Any]], request_id: str,
-                   executions: list[dict[str, Any]], *, automatic: bool = False) -> None:
+                   executions: list[dict[str, Any]], *, automatic: bool = False, resume: bool = False) -> None:
     """为已校验的失败项准备原地重试；调用方持锁并在发请求前持久化。
 
     Args:
@@ -449,6 +463,7 @@ def _prepare_retry(data: dict[str, Any], failed: list[dict[str, Any]], request_i
         request_id: 本轮唯一标识；手动请求重放时用它保证幂等。
         executions: 本次实际使用的官方渠道适配器信息。
         automatic: 自动执行时记录本链轮次和等待时间；显式重试从新额度开始。
+        resume: 目标是缺失位置，没有可被替换的旧答案。
     """
     previous = data.get("retry")
     if previous:
@@ -463,16 +478,16 @@ def _prepare_retry(data: dict[str, Any], failed: list[dict[str, Any]], request_i
     started = time.time()
     data.update(status="running", finished_at=None, error="", result_revision=data.get("result_revision", 0) + 1,
                 retry={"mode": "in_place", "request_id": request_id, "source_run_id": data["run_id"],
-                       "trigger": "automatic" if automatic else "manual",
+                       "trigger": "resume" if resume else ("automatic" if automatic else "manual"),
                        "auto_round": auto["round"], "auto_max_rounds": auto["max_rounds"],
                        "round": len(data.get("retry_history", [])) + 1, "status": "running",
                        "started_at": started, "finished_at": None, "count": len(failed), "done": 0,
                        "next_attempt_at": started + delay,
-                       "retained": len(data["results"]) - len(failed), "targets": [list(_cell(r)) for r in failed],
+                       "retained": len(data["results"]) - (0 if resume else len(failed)), "targets": [list(_cell(r)) for r in failed],
                        "items": [{**{k: r[k] for k in ("site", "model", "question_id", "repeat", "category")},
                                   "status": "queued", "started_at": None, "finished_at": None,
                                   "duration_seconds": None, "reason": ""} for r in failed],
-                       "previous_results": [_editable_result(r) for r in failed], "attempts": [],
+                       "previous_results": [] if resume else [_editable_result(r) for r in failed], "attempts": [],
                        "executions": copy.deepcopy(executions),
                        "prior_costs": copy.deepcopy((previous or {}).get("prior_costs", []))})
 
@@ -636,17 +651,21 @@ def _execute_round(run: Run) -> bool:
                         if run.data.get("retry", {}).get("mode") == "in_place":
                             retry = run.data["retry"]
                             result["retry_request_id"] = retry["request_id"]
-                            index = next(i for i, row in enumerate(run.data["results"]) if _cell(row) == _cell(result))
-                            retry["attempts"].append(copy.deepcopy(result))
-                            retry["done"] = len(retry["attempts"])
+                            # 续跑结果直接落入原批次，避免整套题的原文在 attempts 内再持久化一份。
+                            if retry["trigger"] != "resume":
+                                retry["attempts"].append(copy.deepcopy(result))
+                            retry["done"] += 1
                             item = next(row for row in retry["items"] if _cell(row) == _cell(result))
                             item.update(status=result["status"], finished_at=time.time(),
                                         duration_seconds=result["duration_seconds"], reason=result["reason"])
                             # 取消没有产生可评分的答案，保留原失败项，让用户仍可再次重试。
                             # 其他结果（包括答错）替换旧失败，绝不与旧尝试挑选最高分。
-                            if result["status"] == "cancelled":
+                            if retry["trigger"] == "resume":
+                                run.data["results"].append(result)
+                            elif result["status"] == "cancelled":
                                 _add_prior_cost(retry, result)
                             else:
+                                index = next(i for i, row in enumerate(run.data["results"]) if _cell(row) == _cell(result))
                                 _add_prior_cost(retry, run.data["results"][index])
                                 run.data["results"][index] = result
                             run.data["result_revision"] = run.data.get("result_revision", 0) + 1
