@@ -639,6 +639,50 @@
     plan();
   }
 
+  let speedWindow;
+
+  /**
+   * 用当前阶段最近五分钟完成的项数估算剩余墙钟时间。并发请求按实际完成数计入速度。
+   * @param run 当前批次摘要，续跑和重试使用独立的轮次标识及计数
+   * @return 进度条旁的速度和剩余时间，阶段结束时返回空文本
+   */
+  function estimateRemaining(run) {
+    const review = run.status !== 'running' && run.auto_review?.status === 'running';
+    if (!review && run.status !== 'running') return '';
+    const stage = review ? run.auto_review : run.retry || run;
+    const total = stage.count ?? stage.total;
+    const done = stage.done;
+    const now = Date.now() / 1000;
+    const start = stage.next_attempt_at || stage.started_at;
+    const label = review ? '复核' : '答题';
+    if (!Number.isFinite(start) || start >= now || !(total > done)) return '';
+    const key = JSON.stringify([run.run_id, label, stage.request_id || stage.id, start]);
+    const cutoff = Math.max(start, now - 300);
+    let elapsed = now - start;
+    let completed = done;
+    if (Array.isArray(stage.items) && stage === run.retry) {
+      // 重开页面也能从本轮完成时间还原窗口。沿用墙钟时间，慢请求会自然拉低速度。
+      elapsed = now - cutoff;
+      completed = stage.items.filter(item => item.finished_at > cutoff && item.finished_at <= now).length;
+    } else {
+      // 首次打开时只有累计数，先用本轮均速。积累一分钟观测后改用最近窗口。
+      if (!speedWindow || speedWindow.key !== key) speedWindow = { key, samples: [] };
+      const samples = speedWindow.samples;
+      while (samples.length >= 2 && samples[1].time <= cutoff) samples.shift();
+      if (!samples.length || now - samples.at(-1).time >= 1) samples.push({ time: now, done });
+      if (now - samples[0].time >= 60) {
+        elapsed = now - samples[0].time;
+        completed = done - samples[0].done;
+      }
+    }
+    if (completed < 2) return label + '预计剩余时间待估（近期完成样本不足）';
+    const rate = completed / elapsed;
+    const seconds = Math.ceil((total - done) / rate);
+    const duration = seconds < 60 ? seconds + ' 秒' : seconds < 3600 ? Math.ceil(seconds / 60) + ' 分钟' :
+      Math.floor(seconds / 3600) + ' 小时 ' + Math.floor(seconds % 3600 / 60) + ' 分钟';
+    return label + '速度 ' + (rate * 60).toFixed(1) + ' 项/分钟 · 预计剩余约 ' + duration;
+  }
+
   /**
    * 生成成绩表；不完整批次只展示覆盖率，绝不把剩余未做题当成已判分题。
    * @param {Object} run 服务端摘要
@@ -717,6 +761,8 @@
       node('iq-progress').setAttribute('aria-label', auto.trigger === 'retry_failed' ? '复核重试进度' : '自动复核进度');
     }
     node('iq-export').disabled = false;
+    const estimate = estimateRemaining(run);
+    if (estimate) node('iq-status').textContent += ' · ' + estimate;
     node('iq-stop').hidden = !['running', 'stopping'].includes(run.status);
     node('iq-stop').disabled = run.status === 'stopping';
     const table = element('table');

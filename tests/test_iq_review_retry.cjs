@@ -56,6 +56,22 @@ async function fixture(t) {
   return f;
 }
 
+test('进度随本轮完成速度估时并在停止后清除', async t => {
+  const fixtureState = await fixture(t);
+  const now = 1800000000;
+  fixtureState.dom.window.Date.now = () => now * 1000;
+  Object.assign(fixtureState.run, { status: 'running', total: 100, done: 40, started_at: now - 120 });
+  await fixtureState.refresh();
+  assert.match(fixtureState.$('#iq-status').textContent, /答题速度 20\.0 项\/分钟 · 预计剩余约 3 分钟/);
+  fixtureState.run.retry = { request_id: 'new', trigger: 'resume', started_at: now - 60,
+    done: 0, count: 60, items: [], retained: 40 };
+  await fixtureState.refresh();
+  assert.match(fixtureState.$('#iq-status').textContent, /近期完成样本不足/);
+  fixtureState.run.status = 'cancelled';
+  await fixtureState.refresh();
+  assert.doesNotMatch(fixtureState.$('#iq-status').textContent, /预计剩余/);
+});
+
 test('batch retry is visible, confirms count and reviewer, cancel sends nothing', async t => {
   const f = await fixture(t);
   assert.equal(f.$('#iq-review-retry').hidden, false);
