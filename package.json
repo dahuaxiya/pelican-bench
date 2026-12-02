@@ -1,6 +1,6 @@
 {
   "name": "pelican-bench",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Benchmark model endpoints from your own computer with a local web UI.",
   "license": "MIT",
   "engines": { "node": ">=20" },

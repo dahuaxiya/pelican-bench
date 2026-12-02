@@ -260,6 +260,12 @@
     <div id="iq-retry-confirm" class="iq-retry-confirm" role="group" aria-labelledby="iq-retry-confirm-title" hidden>
       <strong id="iq-retry-confirm-title">确认重试接口失败</strong>
       <p id="iq-retry-confirm-description"></p>
+      <fieldset id="iq-resume-options" hidden>
+        <legend>本轮运行参数</legend>
+        <label>并发 <input id="iq-resume-concurrency" type="number" required min="1" max="200"></label>
+        <label>单次请求时限（秒） <input id="iq-resume-timeout_seconds" type="number" required min="10" max="1800"></label>
+        <label>输出上限（tokens） <input id="iq-resume-max_tokens" type="number" required min="128" max="262144"></label>
+      </fieldset>
       <div class="iq-actions">
         <button id="iq-retry-confirm-submit" type="button" class="primary" data-icon="play">确认重试</button>
         <button id="iq-retry-confirm-cancel" type="button">取消</button>
