@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="/static/network.css">
 <link rel="stylesheet" href="/static/availability.css">
 <link rel="stylesheet" href="/static/health.css">
+<link rel="stylesheet" href="/static/sites.css">
 </head>
 <body>
 <a class="skip-link" href="#main">跳到内容</a>
@@ -30,12 +31,24 @@
     <span class="nav-caption">工作区</span>
     <a class="tab" data-view="run" href="#run"><i data-lucide="play" aria-hidden="true"></i><span>SVG 跑批</span></a>
     <a class="tab" data-view="history" href="#history"><i data-lucide="history" aria-hidden="true"></i><span>运行历史</span></a>
+    <a class="tab" data-view="sites" href="#sites"><i data-lucide="key-round" aria-hidden="true"></i><span>站点管理</span></a>
     <a class="tab" data-view="settings" href="#settings"><i data-lucide="settings-2" aria-hidden="true"></i><span>设置</span></a>
   </nav>
   <div class="workspace-label"><i data-lucide="monitor" aria-hidden="true"></i><span>本地工作区<small>Pelican Bench</small></span></div>
 </header>
 
 <main id="main" tabindex="-1">
+  <section id="view-sites" class="view hidden" aria-labelledby="directory-heading">
+    <div class="page-heading"><div><h2 id="directory-heading">站点管理</h2><p class="page-description" id="directory-summary">管理站点、访问 Key 和各自的可用模型。</p></div><button class="primary" id="addSite" data-icon="plus" disabled>添加站点</button></div>
+    <div class="layout">
+      <aside aria-label="站点目录"><div class="rowhead"><h3>站点目录</h3><span class="directory-count" id="site-total"></span></div><label class="site-search"><i data-lucide="search" aria-hidden="true"></i><input type="search" id="site-filter" aria-label="搜索站点名称或地址" placeholder="搜索名称或地址"></label><nav class="sites" aria-label="站点列表"></nav><p class="hint no-match" hidden>没有匹配的站点</p><select id="site-switch" aria-label="切换站点"></select></aside>
+      <article aria-label="站点详情"></article>
+    </div>
+    <p class="hint" id="pageStatus" role="status"></p>
+    <dialog aria-labelledby="title"><form><header class="editor-head"><small id="editor-context"></small><h2 id="title"></h2></header><div id="fields"></div><p class="msg" role="alert"></p>
+      <div class="footer"><button type="button" class="remove">删除</button><button type="button" id="cancel">取消</button><button class="primary" id="save">保存</button></div>
+    </form></dialog>
+  </section>
   <section id="view-health" class="view hidden" aria-labelledby="health-title">
     <div class="page-heading"><div><h2 id="health-title">健康检查</h2><p class="page-description">当前环境 · 官方模型可用性与速度</p></div><button id="health-refresh" data-icon="refresh-cw" data-icon-only="true" title="刷新记录和模型目录">刷新记录和模型目录</button></div>
     <form id="health-form">
@@ -358,7 +371,7 @@
     <div class="settings-layout">
       <nav class="settings-nav" aria-label="设置分区">
         <button type="button" data-settings="general" aria-current="page" aria-controls="settings-general"><span class="settings-icon" aria-hidden="true"><i data-lucide="sliders-horizontal"></i></span><span>运行参数<small>输出与请求</small></span></button>
-        <button type="button" data-settings="sites" aria-controls="settings-sites"><span class="settings-icon" aria-hidden="true"><i data-lucide="network"></i></span><span>模型站点<small id="settings-site-count">连接与覆盖</small></span></button>
+        <button type="button" data-settings="sites" aria-controls="settings-sites"><span class="settings-icon" aria-hidden="true"><i data-lucide="network"></i></span><span>渠道高级参数<small id="settings-site-count">连接与覆盖</small></span></button>
         <button type="button" data-settings="prompt" aria-controls="settings-prompt"><span class="settings-icon" aria-hidden="true"><i data-lucide="text-cursor-input"></i></span><span>提示词<small>定义生成内容</small></span></button>
         <button type="button" data-settings="pricing" aria-controls="settings-pricing"><span class="settings-icon" aria-hidden="true"><i data-lucide="coins"></i></span><span>费用估算<small>模型单价</small></span></button>
       </nav>
@@ -379,9 +392,10 @@
               <div class="settings-row"><div><label for="p-timeout">请求超时</label><p>超过这个时长未完成时，结束本次请求。</p></div><div class="settings-input-unit"><input id="p-timeout" type="number" min="10" max="900" step="1" required><span>秒</span></div></div>
               <div class="settings-row"><div><label for="p-temperature">随机程度 <span class="settings-subtle">Temperature</span></label><p>较低更稳定，较高更多样。部分模型可能忽略此参数。</p></div><input id="p-temperature" type="number" min="0" max="2" step="0.1" required></div>
             </div>
+        <a href="#sites" class="button">站点管理 · Key 与模型</a>
           </section>
           <section id="settings-sites" class="settings-panel" hidden aria-labelledby="settings-sites-title">
-            <div class="settings-section-heading settings-heading-action"><div><h3 id="settings-sites-title">模型站点</h3><p>连接不同服务，并为每个站点设置专用参数。</p></div><button type="button" id="btn-add-site" data-icon="plus">添加站点</button></div>
+            <div class="settings-section-heading settings-heading-action"><div><h3 id="settings-sites-title">渠道高级参数</h3><p><a href="#sites">打开站点管理</a>，按 Key 获取和选择模型。</p></div><button type="button" id="btn-add-site" data-icon="plus" hidden>添加站点</button></div>
             <div id="sites"></div>
           </section>
           <section id="settings-prompt" class="settings-panel" hidden aria-labelledby="settings-prompt-title">
@@ -427,3 +441,4 @@
 <script src="/static/iq.js"></script>
 </body>
 </html>
+<script type="module" src="/static/sites.js"></script>

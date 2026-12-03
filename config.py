@@ -66,13 +66,14 @@ DEFAULTS: dict[str, Any] = {
 _LOCK = threading.RLock()
 
 
-def load(*, include_official: bool = True) -> dict[str, Any]:
+def load(*, include_official: bool = True, include_disabled: bool = False) -> dict[str, Any]:
     """读取配置，缺失的键用默认值补齐。
 
     配置文件不存在时返回一份纯默认配置，而不是抛错，这样第一次启动可以直接进
     设置页填站点，不需要用户先手动拷一份 config.example.json。
 
     @param include_official 普通站点目录查询可关闭账号渠道探测；其他调用保持默认
+    @param include_disabled 管理配置时读取全部渠道，执行评测时仅提供启用的渠道
     @return 补齐默认值后的配置字典，调用方可以安全地直接索引已知键
     """
     raw: dict[str, Any] = {}
@@ -91,7 +92,7 @@ def load(*, include_official: bool = True) -> dict[str, Any]:
         cfg["prompt"] = DEFAULT_PROMPT
     import official_channels
     cfg["sites"] = [_normalise_site(s) for s in cfg.get("sites") or [] if isinstance(s, dict)
-                    and not official_channels.reserved(s)]
+                    and not official_channels.reserved(s) and (include_disabled or s.get("enabled") is not False)]
     if include_official:
         cfg["sites"].extend(channel.site_config() for channel in official_channels.adapters())
     cfg["pricing"] = _normalise_pricing(cfg.get("pricing"))
@@ -139,9 +140,9 @@ def save_review_settings(data: dict[str, Any]) -> dict[str, str]:
             raise ValueError(label + "必须是 1 到 256 个字符的非空名称")
         selected[field] = value.strip()
     with _LOCK:
-        cfg = load()
+        cfg = load(include_disabled=True)
         # 仅按服务端站点名寻址；保存不查 /models，避免目录缓存缺失挡住合法选择。
-        if not any(s["name"] == selected["iq_auto_review_site"] and s.get("base_url") for s in cfg["sites"]):
+        if not any(s["name"] == selected["iq_auto_review_site"] and s.get("base_url") and s.get("enabled", True) for s in cfg["sites"]):
             raise ValueError("找不到已配置的复核站点：" + selected["iq_auto_review_site"])
         cfg.update(selected)
         save(cfg)
@@ -177,6 +178,7 @@ def _normalise_site(site: dict[str, Any]) -> dict[str, Any]:
         "name": str(site.get("name") or "").strip(),
         "base_url": str(site.get("base_url") or "").strip().rstrip("/"),
         "api_key": str(site.get("api_key") or ""),
+        **{field: site[field] for field in ("group_id", "key_label", "enabled", "model_selection") if field in site},
         # models 只作为 /v1/models 拉取失败时的兜底候选，平时留空。
         "models": [str(m).strip() for m in models if str(m).strip()] if isinstance(models, list) else [],
         "pricing": _normalise_pricing(site.get("pricing")),

@@ -15,6 +15,28 @@
   /** @param {string} id 页面固定 ID @return {HTMLElement} 对应控件 */
   function node(id) { return document.getElementById(id); }
 
+  const channelLabels = new Map();
+
+  /** 从公开目录读取站点和 Key 名称；同名组合附渠道标识，避免不同地址的同名站点也无法区分。 */
+  async function loadChannelLabels() {
+    try {
+      const directory = await request('/api/site-directory');
+      const pairs = directory.sites.flatMap(site => site.keys.map(key => [key.id, site.name + ' / ' + key.name]));
+      const seen = new Set(); const repeated = new Set();
+      for (const [, label] of pairs) { if (seen.has(label)) { repeated.add(label); } seen.add(label); }
+      channelLabels.clear();
+      for (const [id, label] of pairs) { channelLabels.set(id, repeated.has(label) ? label + '（' + id + '）' : label); }
+    } catch {
+      // 老版本服务可能没有目录接口；不从渠道名猜站点，也不阻止读取原有成绩。
+      channelLabels.clear();
+    }
+  }
+
+  /** 仅用于显示，不可反向解析或用于任务提交；已删除的渠道和官方账号沿用原标识。
+   * @param {string} id 执行渠道标识 @return {string} 可读的站点和 Key 名称
+   */
+  function channelLabel(id) { return channelLabels.get(id) || id; }
+
   /**
    * 只创建文本 DOM，模型名和远端错误都不能进入 HTML 解析器。
    * @param {string} tag 标签
@@ -129,7 +151,7 @@
     heading.append(element('span', label), element('small', rank == null ? '未排名' : '#' + rank));
     cell.append(heading, element('strong', score === null ?
       (basis === 'after' ? '待复核' : '—') : number(score, 2) + '%', score === null ? 'iq-score-pending' : ''));
-    if (bars && score !== null) { cell.append(accuracyBar(score, row.site + ' / ' + row.model + ' ' + label)); }
+    if (bars && score !== null) { cell.append(accuracyBar(score, channelLabel(row.site) + ' / ' + row.model + ' ' + label)); }
     return cell;
   }
 
@@ -149,13 +171,13 @@
     entries.forEach(({ row, rank }) => {
       const item = element('div', undefined, 'iq-bar-item'); item.setAttribute('role', 'listitem');
       const identity = element('div', undefined, 'iq-bar-identity');
-      identity.append(element('strong', row.model), element('small', row.site),
+      identity.append(element('strong', row.model), element('small', channelLabel(row.site)),
         element('small', '平均耗时 ' + (rankValue(row, 'mean_seconds') === null ? '—' : number(row.mean_seconds) + 's')));
       item.append(element('span', rank == null ? '—' : String(rank), 'iq-bar-rank'), identity,
         comparisonScore(row, 'before', positions.before.get(row), true),
         comparisonScore(row, 'after', positions.after.get(row), true));
       const link = element('button', undefined, 'record-action'); link.type = 'button';
-      link.title = '查看记录'; link.setAttribute('aria-label', '查看 ' + row.site + ' / ' + row.model + ' 的记录');
+      link.title = '查看记录'; link.setAttribute('aria-label', '查看 ' + channelLabel(row.site) + ' / ' + row.model + ' 的记录');
       const icon = window.BenchUI?.icon('arrow-right');
       link.append(icon || element('span', '查看'));
       link.addEventListener('click', () => showRun(row.run_id, [row.site, row.model]).then(() =>
@@ -225,7 +247,7 @@
       node('iq-rank-scope-label').textContent = caption;
       node('iq-rank-scope').setAttribute('aria-label', '排行榜' + caption);
       const values = Array.from(new Set(validEntries.map(row => row[mode]))).sort();
-      rankOptions(node('iq-rank-scope'), values.map(value => [value, value]), state.rankScope[mode], '暂无' + caption);
+      rankOptions(node('iq-rank-scope'), values.map(value => [value, mode === 'site' ? channelLabel(value) : value]), state.rankScope[mode], '暂无' + caption);
       state.rankScope[mode] = node('iq-rank-scope').value;
     }
     const rows = validEntries.filter(row => mode === 'all' || row[mode] === state.rankScope[mode]);
@@ -284,9 +306,9 @@
       // 页首可能与上一页末尾同分，必须保留此前行计算出的名次。
       if (index < offset || index >= end) { return; }
       const tr = element('tr');
-      tr.append(element('td', rank == null ? '—' : String(rank)), element('td', row.site), element('td', row.model));
-      tr.children[2].dataset.site = row.site;
-      tr.children[2].setAttribute('aria-label', row.model + '，站点 ' + row.site);
+      tr.append(element('td', rank == null ? '—' : String(rank)), element('td', channelLabel(row.site)), element('td', row.model));
+      tr.children[2].dataset.site = channelLabel(row.site);
+      tr.children[2].setAttribute('aria-label', row.model + '，站点 ' + channelLabel(row.site));
       // 手机隐藏独立耗时列，按耗时排序时仍需能在模型旁核对排序数值。
       if (basis === 'mean_seconds') {
         tr.children[2].append(element('small', rankValue(row, basis) === null ? '耗时未知' :
@@ -298,7 +320,7 @@
       tr.append(element('td', rankValue(row, 'mean_seconds') === null ? '—' : number(row.mean_seconds) + 's'));
       tr.append(element('td', new Date((row.completed_at ?? row.started_at) * 1000).toLocaleString()));
       const link = element('button'); link.type = 'button'; link.className = 'record-action';
-      link.title = '查看记录'; link.setAttribute('aria-label', '查看 ' + row.site + ' / ' + row.model + ' 的记录');
+      link.title = '查看记录'; link.setAttribute('aria-label', '查看 ' + channelLabel(row.site) + ' / ' + row.model + ' 的记录');
       link.append(element('span', '查看记录'));
       const arrow = window.BenchUI?.icon('arrow-right'); if (arrow) { link.append(arrow); }
       link.addEventListener('click', () => {
@@ -486,7 +508,7 @@
       items.forEach(item => {
         const row = element('tr');
         const model = element('td'); const identity = element('div', undefined, 'iq-identity');
-        identity.append(element('strong', item.model), element('small', item.site)); model.append(identity);
+        identity.append(element('strong', item.model), element('small', channelLabel(item.site))); model.append(identity);
         const question = element('td');
         question.append(element('span', item.question_id), element('small', '第 ' + item.repeat + ' 次'));
         const status = element('td'); const duration = element('td');
@@ -549,17 +571,18 @@
     state.sites.forEach(site => {
       const section = element('div', undefined, 'iq-site');
       const head = element('div', undefined, 'iq-site-head');
-      head.append(element('strong', site.name), element('span', (state.models[site.name] || []).length + ' 个模型', 'muted'));
+      const display = channelLabel(site.name);
+      head.append(element('strong', display), element('span', (state.models[site.name] || []).length + ' 个模型', 'muted'));
       const search = element('input');
-      search.type = 'search'; search.placeholder = '筛选模型'; search.setAttribute('aria-label', '筛选 ' + site.name + ' 的模型');
+      search.type = 'search'; search.placeholder = '筛选模型'; search.setAttribute('aria-label', '筛选 ' + display + ' 的模型');
       head.append(search); section.append(head);
       if (site.note || site.error) { section.append(element('p', site.error || site.note, 'muted')); }
       if (failures && failures[site.name]) { section.append(element('p', failures[site.name], 'iq-error')); }
       const choices = element('div', undefined, 'iq-choices');
-      const selectAll = element('button', '全选本站'); selectAll.type = 'button';
-      selectAll.setAttribute('aria-label', '全选 ' + site.name + ' 的模型');
+      const selectAll = element('button', '全选本组'); selectAll.type = 'button';
+      selectAll.setAttribute('aria-label', '全选 ' + display + ' 的模型');
       const selectNone = element('button', '取消全选'); selectNone.type = 'button';
-      selectNone.setAttribute('aria-label', '取消全选 ' + site.name + ' 的模型');
+      selectNone.setAttribute('aria-label', '取消全选 ' + display + ' 的模型');
       selectAll.addEventListener('click', () => selectModels(choices, true));
       selectNone.addEventListener('click', () => selectModels(choices, false));
       head.append(selectAll, selectNone);
@@ -593,7 +616,7 @@
     if (state.loading) { return; }
     state.loading = true; plan(); node('iq-load-models').disabled = true; error('');
     try {
-      const saved = await request('/api/config');
+      const [saved] = await Promise.all([request('/api/config'), loadChannelLabels()]);
       state.sites = saved.sites;
       const failures = {};
       await Promise.all(state.sites.map(async site => {
@@ -779,7 +802,7 @@
     run.summary.forEach(summary => {
       const row = element('tr');
       const identity = element('td'); const text = element('div', undefined, 'iq-identity');
-      text.append(element('strong', summary.model), element('small', summary.site)); identity.append(text); row.append(identity);
+      text.append(element('strong', summary.model), element('small', channelLabel(summary.site))); identity.append(text); row.append(identity);
       const final = summary.final;
       const score = element('td', final?.ability_score != null ? number(final.ability_score, 2) :
         final?.pending ? (final.review_failed ? '复核失败' : inReview ? '复核中' : '待复核') : '—', 'iq-index');
@@ -827,7 +850,7 @@
     const opened = new Set(Array.from(box.querySelectorAll('details[open]')).map(d => d.dataset.key));
     box.replaceChildren();
     const heading = element('div', undefined, 'iq-details-heading');
-    heading.append(element('h3', pair[0] + ' / ' + pair[1] + ' · 逐题记录'));
+    heading.append(element('h3', channelLabel(pair[0]) + ' / ' + pair[1] + ' · 逐题记录'));
     const filter = element('select'); filter.setAttribute('aria-label', '筛选答题结果');
     [['all', '全部结果'], ['errors', '答错 / 格式 / 截断'], ['review', '待复核'], ['service', '接口失败 / 评测异常'], ['cancelled', '已取消'], ['correct', '正确']].forEach(entry => { const o = element('option', entry[1]); o.value = entry[0]; filter.append(o); });
     heading.append(filter); box.append(heading);
@@ -877,7 +900,7 @@
   /** 同步复核站点和模型选项；仅展示候选，不自动发起付费复核。 */
   function judgeOptions() {
     const site = node('iq-judge-site');
-    rankOptions(site, state.sites.map(s => [s.name, s.name]), site.value || state.judgeSite, '暂无站点');
+    rankOptions(site, state.sites.map(s => [s.name, channelLabel(s.name)]), site.value || state.judgeSite, '暂无站点');
     // 初始手动复核沿用自动复核渠道，不能因配置中的站点顺序而默认换成另一个收费渠道。
     // /models 缓存尚未保存时仍允许使用服务端明确配置的评委；权限以实际调用结果为准。
     const models = Array.from(new Set((state.models[site.value] || []).concat(
@@ -897,7 +920,7 @@
     node('iq-judge-refresh').disabled = locked || !site.value;
     node('iq-judge-save').disabled = locked || !site.value || !model.value;
     node('iq-judge-current').textContent = state.judgeSite && state.judgeModel ?
-      '当前自动复核：' + state.judgeSite + ' / ' + state.judgeModel : '尚未配置';
+      '当前自动复核：' + channelLabel(state.judgeSite) + ' / ' + state.judgeModel : '尚未配置';
   }
 
   /** 标记用户修改的复核草稿；尚未保存时只影响手动复核，不替换自动复核配置。 */
@@ -936,7 +959,7 @@
    * @param {Object} job 服务端复核状态
    */
   function renderReview(panel, job) {
-    panel.replaceChildren(element('h4', '评分 Agent · ' + job.judge_site + ' / ' + job.judge_model));
+    panel.replaceChildren(element('h4', '评分 Agent · ' + channelLabel(job.judge_site) + ' / ' + job.judge_model));
     if (job.status === 'running') { panel.append(element('p', '正在复核…')); return; }
     if (job.status !== 'completed') { panel.append(element('p', job.error || '复核未完成', 'iq-error')); return; }
     panel.append(element('p', (job.advisory === false ? '复核结论：' : '历史建议：') + (outcomes[job.suggestion.status] || '待复核') + ' · ' + job.extraction.reason));
@@ -1197,7 +1220,7 @@
     node('iq-review-retry-submit').disabled = blocked || Boolean(local?.submitting);
     if (local?.confirming) {
       node('iq-review-retry-confirm-description').textContent = '复核 ' + count + ' 条失败或中断的记录，使用 ' +
-        local.request.judge_site + ' / ' + local.request.judge_model +
+        channelLabel(local.request.judge_site) + ' / ' + local.request.judge_model +
         '。保留已完成复核，不重新答题，结果更新到本批次。复核会消耗所选渠道额度。';
     }
     feedback.replaceChildren();
@@ -1206,7 +1229,7 @@
       const label = active ? (batch.status === 'queued' ? '等待复核' : '复核重试中') :
         ({ completed: '复核重试完成', partial: '复核重试部分完成', interrupted: '复核重试已中断' }[batch.status] || '复核重试失败');
       feedback.append(element('strong', label + ' · ' + batch.done + ' / ' + batch.total));
-      feedback.append(element('p', batch.judge_site + ' / ' + batch.judge_model +
+      feedback.append(element('p', channelLabel(batch.judge_site) + ' / ' + batch.judge_model +
         (active ? '' : ' · 完成 ' + batch.completed + ' 条，失败 ' + batch.failed + ' 条') +
         (batch.error ? ' · ' + batch.error : '')));
     }
@@ -1284,7 +1307,7 @@
     try {
       // 画廊只用于补全历史模型名称；它的扫描耗时或失败不能阻挡 IQ 成绩。
       const galleryRequest = request('/api/gallery').catch(() => ({ cells: [] }));
-      const [saved, catalog] = await Promise.all([request('/api/config'), request('/api/iq/suites')]);
+      const [saved, catalog] = await Promise.all([request('/api/config'), request('/api/iq/suites'), loadChannelLabels()]);
       state.sites = saved.sites; state.suites = catalog.suites;
       state.judgeSite = saved.iq_auto_review_site || ''; state.judgeModel = saved.iq_auto_review_model || '';
       // 刷新运行记录或返回本页时保留题集选择，避免把完整评测静默改成试跑。
@@ -1403,3 +1426,5 @@
     else { clearTimeout(state.timer); }
   });
 }());
+  // 站点页保存后，下次进入 IQ 需重新读取标签及可选渠道；已选模型仍按不变的执行标识匹配。
+  document.addEventListener('site-directory-saved', () => { state.ready = false; state.detailKey = ''; });

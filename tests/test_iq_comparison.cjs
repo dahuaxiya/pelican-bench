@@ -25,9 +25,10 @@ function entry(model, before, after, seconds = 10) {
  * @param {Array<object>} entries 合成榜单行
  * @param {Function|null} historyResponse 可暂停或拒绝历史响应，验证榜单独立加载
  * @param {Function|null} galleryResponse 可暂停画廊响应，验证可选模型目录不阻挡榜单
+ * @param {Array<object>} directory 合成站点目录，只使用测试渠道标识和模型
  * @return {Promise<object>} 页面查询、选择器和可变榜单快照
  */
-async function fixture(t, entries, historyResponse = null, galleryResponse = null) {
+async function fixture(t, entries, historyResponse = null, galleryResponse = null, directory = []) {
   const root = path.join(__dirname, '..');
   const dom = new JSDOM(fs.readFileSync(path.join(root, 'static/index.html'), 'utf8'), {
     runScripts: 'outside-only', url: 'http://127.0.0.1:8780/#iq'
@@ -38,9 +39,11 @@ async function fixture(t, entries, historyResponse = null, galleryResponse = nul
   const board = { scoring: 'comparison', cohort_id: 'fixture', cohorts: [{ id: 'fixture', suite }], entries };
   const calls = [];
   dom.window.fetch = async (url, options) => {
-    calls.push({ url, method: options?.method || 'GET' });
+    calls.push({ url, method: options?.method || 'GET', body: options?.body && JSON.parse(options.body) });
     let data;
-    if (url === '/api/config') { data = { sites: [] }; }
+    if (url === '/api/config') { data = { sites: directory.flatMap(group => group.keys.map(key => ({ name: key.id, models: key.models }))) }; }
+    else if (url === '/api/site-directory') { data = { sites: directory }; }
+    else if (url === '/api/iq/run') { data = { run_id: 'a'.repeat(32) }; }
     else if (url === '/api/gallery') { data = galleryResponse ? await galleryResponse() : { cells: [] }; }
     else if (url === '/api/iq/suites') { data = { suites: [suite] }; }
     else if (url === '/api/iq/runs') { data = historyResponse ? await historyResponse() : { runs: [] }; }
@@ -64,6 +67,20 @@ async function fixture(t, entries, historyResponse = null, galleryResponse = nul
   assert.equal($('#iq-rank-error').hidden, true, $('#iq-rank-error').textContent);
   return { dom, $, all, choose, calls, board, tick };
 }
+
+/** 跨站重名不要求用户改 Key 名；验证选模、评委、榜单及最终请求都能区分两个渠道。 */
+test('two sites can evaluate the same model with identically named keys', async t => {
+  const directory = ['萝卜', '星行'].map((name, index) => ({ name, keys: [{ id: 'channel-' + index, name: '默认', models: ['shared'] }] }));
+  const entries = directory.map((group, index) => ({ ...entry('shared', 50, 90 - index), site: group.keys[0].id }));
+  const f = await fixture(t, entries, null, null, directory);
+  const labels = ['萝卜 / 默认', '星行 / 默认'];
+  assert.deepEqual(f.all('.iq-site-head strong').map(el => el.textContent), labels);
+  assert.deepEqual(f.all('#iq-judge-site option').map(el => [el.value, el.textContent]), labels.map((text, index) => ['channel-' + index, text]));
+  assert.deepEqual(f.all('.iq-bar-identity small:first-of-type').map(el => el.textContent), labels);
+  for (const input of f.all('#iq-models input[type=checkbox]')) { input.click(); }
+  f.$('#iq-start').click(); await f.tick();
+  assert.deepEqual(f.calls.find(call => call.url === '/api/iq/run')?.body.tasks, entries.map(({ site, model }) => ({ site, model })));
+});
 
 test('ranking renders while history is pending or failed', async t => {
   let rejectHistory;

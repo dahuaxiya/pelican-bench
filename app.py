@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 import bench
 import config
+import site_directory
 import llm
 import iq
 import iq_tasks
@@ -196,6 +197,8 @@ class Handler(BaseHTTPRequestHandler):
                 # CLI 复用已有实例前核对随机标识；此接口不触发账号检查或模型请求。
                 self._json({"application": "pelican-bench",
                             "instance": getattr(self.server, "instance_id", None)})
+            elif path == "/api/site-directory":
+                self._json(site_directory.snapshot(config.load(include_official=False, include_disabled=True)))
             elif path == "/api/config":
                 # 只回掩码后的配置，明文 key 不出进程。
                 self._json(config.public_config(config.load()))
@@ -318,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(self.server, "stopping", False):
                 self._json({"error": "服务正在停止，不再接受操作"}, 503)
                 return
-            if path in ("/api/run", "/api/config", "/api/probe", "/api/probe/cancel", "/api/cli/site", "/api/runtime/stop") or path.startswith(("/api/chatgpt/", "/api/kimi/", "/api/network/", "/api/availability/", "/api/health-check/")):
+            if path in ("/api/run", "/api/config", "/api/site-directory", "/api/probe", "/api/probe/cancel", "/api/cli/site", "/api/runtime/stop") or path.startswith(("/api/chatgpt/", "/api/kimi/", "/api/network/", "/api/availability/", "/api/health-check/")):
                 # SVG 与设置同样可触发账号用量或改变路由，不能允许第三方网页借本机登录态代发。
                 origin = self.headers.get("Origin")
                 if origin and origin != "http://" + self.headers.get("Host", ""):
@@ -428,6 +431,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_iq_post(path)
             elif path in ("/api/swe/run", "/api/swe/cancel"):
                 self._api_iq_post(path)
+            elif path == "/api/site-directory":
+                self._json(site_directory.update(self._read_json()))
             elif path == "/api/config":
                 self._api_save_config()
             elif path == "/api/run":
@@ -499,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
         if official_channels.reserved({"name": name, "base_url": data.get("base_url")}):
             raise ValueError("内置账号渠道请在设置页登录，不能通过普通站点配置替换")
         with config._LOCK:
-            cfg = config.load()
+            cfg = config.load(include_disabled=True)
             old = next((s for s in cfg["sites"] if s["name"] == name), None)
             if action == "remove":
                 if old is None:
@@ -593,10 +598,15 @@ class Handler(BaseHTTPRequestHandler):
             if name == channel.SITE:
                 self._json(channel.catalog(refresh=query.get("refresh") == ["1"]))
                 return
-        cfg = config.load(include_official=False)
+        full_catalog = query.get("catalog") == ["1"]
+        cfg = config.load(include_official=False, include_disabled=full_catalog)
         site = next((s for s in cfg["sites"] if s["name"] == name), None)
         if not site:
             self._json({"error": f"找不到站点：{name}"}, 404)
+            return
+        # 管理页请求完整上游目录；普通评测选择器遵循用户明确保存的清单，包括空清单。
+        if site.get("model_selection") and not full_catalog:
+            self._json({"models": site["models"]})
             return
         try:
             result = _model_catalog(site, refresh=query.get("refresh") == ["1"])
@@ -648,7 +658,9 @@ class Handler(BaseHTTPRequestHandler):
         """
         incoming = self._read_json()
         with config._LOCK:
-            old = config.load()
+            old = config.load(include_disabled=True)
+            if incoming.get("site_directory_version") != old.get("site_directory_version"):
+                raise ValueError("站点管理已更新，请刷新设置后再保存")
             merged = config.merge_secrets(incoming, old)
             # 只覆盖该表单负责的字段；其余能力的配置必须取锁内最新值，不能用前端旧快照。
             normalised = {
@@ -659,7 +671,8 @@ class Handler(BaseHTTPRequestHandler):
                 "max_tokens": int(merged.get("max_tokens") or 8000),
                 "temperature": float(merged.get("temperature") or 0.7),
                 "pricing": config._normalise_pricing(merged.get("pricing")),
-                "sites": [config._normalise_site(s) for s in merged.get("sites") or [] if isinstance(s, dict)],
+                "sites": [config._normalise_site(s) for s in merged.get("sites") or [] if isinstance(s, dict)]
+                         + [site for site in old["sites"] if site.get("enabled") is False],
             }
             config.save(normalised)
             result = config.public_config(config.load())

@@ -1,0 +1,77 @@
+#view-sites { --directory-tint: color-mix(in srgb, var(--accent-soft) 44%, var(--page-surface)); }
+#view-sites .layout { display:grid; grid-template-columns:clamp(210px,23%,310px) minmax(0,1fr); align-items:start; gap:24px; }
+#view-sites :is(aside,article,dialog) { min-width:0; background:var(--page-surface); color:var(--page-text); border:1px solid var(--page-border); border-radius:16px; }
+#view-sites aside { padding:16px 12px 12px; }
+#view-sites :is(.rowhead,.bar,.banner,.modelbar,.site-identity,.key-identity,.footer) { display:flex; align-items:center; gap:12px; }
+#view-sites :is(.rowhead,.bar,.banner,.modelbar) { justify-content:space-between; }
+#view-sites aside .rowhead { padding:0 4px; }
+#view-sites .directory-count { padding:1px 8px; border-radius:20px; font-variant-numeric:tabular-nums; }
+#view-sites :is(.directory-count,.site-initial,.models code) { background:var(--page-inset); }
+#view-sites :is(small,.hint,.model-note,.model-label,.directory-count) { color:var(--page-secondary); font-size:12px; }
+#view-sites .site-search { position:relative; display:block; margin:14px 0 8px; }
+#view-sites .site-search :is(svg,i) { position:absolute; left:10px; top:50%; transform:translateY(-50%); width:15px; color:var(--page-secondary); pointer-events:none; }
+#view-sites .site-search input { width:100%; min-width:0; padding-left:32px; }
+#view-sites .sites { display:grid; gap:3px; max-height:65dvh; overflow:auto; padding:3px; }
+#view-sites .sites button { display:grid; grid-template-columns:28px minmax(0,1fr) auto; gap:9px; align-items:center; text-align:start; width:100%; min-height:43px; padding:6px 9px; border:1px solid transparent; box-shadow:none; background:transparent; }
+#view-sites .sites b { overflow-wrap:anywhere; font-size:13px; font-weight:550; }
+#view-sites .sites button:hover { background:var(--page-inset); }
+#view-sites .sites button[aria-pressed=true] { background:var(--accent-soft); border-color:color-mix(in srgb,var(--page-blue) 24%,transparent); }
+#view-sites :is(.site-initial,.site-emblem) { display:grid; place-items:center; text-transform:uppercase; font-weight:650; }
+#view-sites .site-initial { height:28px; width:28px; border-radius:8px; color:var(--page-secondary); }
+#view-sites [aria-pressed=true] .site-initial { color:var(--page-blue); background:var(--page-surface); }
+#view-sites #site-switch { display:none; }
+#view-sites .banner { padding:22px 24px; flex-wrap:wrap; background:linear-gradient(105deg,var(--directory-tint),var(--page-surface)); border-radius:16px 16px 0 0; border-bottom:1px solid var(--page-border); }
+#view-sites .site-identity { min-width:0; max-width:100%; }
+#view-sites .site-identity > div { min-width:0; }
+#view-sites .site-emblem { flex:none; width:44px; height:44px; border-radius:13px; color:var(--page-blue); background:var(--accent-soft); font-size:21px; }
+#view-sites .banner h2 { margin:0; font-size:21px; line-height:1.4; }
+#view-sites .banner code { color:var(--page-secondary); font-size:12px; overflow-wrap:anywhere; }
+#view-sites .bar { padding:20px 24px 12px; }
+#view-sites .keys { padding:0 24px 24px; display:grid; gap:10px; }
+#view-sites .key { min-width:0; border:1px solid var(--page-border); border-radius:12px; padding:14px 16px; }
+#view-sites .key-identity { flex-wrap:wrap; min-width:0; gap:8px; }
+#view-sites .key h4 { margin:0; font-size:16px; }
+#view-sites .key button { color:var(--page-blue); box-shadow:none; }
+#view-sites .state { display:inline-flex; align-items:center; gap:5px; background:var(--page-inset); color:var(--page-secondary); border-radius:14px; padding:1px 8px; font-size:11px; white-space:nowrap; }
+#view-sites .state::before { content:''; width:5px; height:5px; background:currentColor; border-radius:50%; }
+#view-sites .state[data-enabled=true] { color:var(--positive); background:color-mix(in srgb,var(--positive) 9%,var(--page-surface)); }
+#view-sites .model-label { margin:10px 0 5px; }
+#view-sites .models { display:flex; flex-wrap:wrap; align-items:baseline; gap:5px; }
+#view-sites .models code { max-width:100%; overflow-wrap:anywhere; padding:2px 7px; border-radius:5px; font-size:12px; }
+#view-sites .model-more { min-width:0; max-width:100%; }
+#view-sites .model-more summary { cursor:pointer; color:var(--page-blue); font-size:12px; padding:3px 4px; }
+#view-sites .model-more[open] { flex-basis:100%; }
+#view-sites .empty { padding:24px; color:var(--page-secondary); }
+#view-sites .empty p { margin-bottom:0; }
+#view-sites dialog { width:min(490px,94vw); max-height:90dvh; overflow:auto; padding:0; box-shadow:0 18px 70px rgb(16 31 48 / 18%); }
+#view-sites dialog::backdrop { background:rgb(20 29 47 / 38%); }
+#view-sites .editor-head { padding:20px 22px 12px; border-bottom:1px solid var(--page-border); }
+#view-sites .editor-head h2 { margin:2px 0 0; font-size:21px; }
+#view-sites #fields { padding:10px 22px; }
+#view-sites dialog label { display:grid; gap:5px; margin:10px 0; }
+#view-sites dialog input:not([type=checkbox]) { width:100%; min-width:0; }
+#view-sites .modelbar { margin-top:18px; }
+#view-sites .choices { max-height:28dvh; overflow:auto; overscroll-behavior:contain; margin:8px 0; border:1px solid var(--page-border); border-radius:9px; }
+#view-sites .choices:empty, #view-sites .msg:empty { display:none; }
+#view-sites dialog :is(.check,.choice) { display:flex; align-items:center; gap:9px; }
+#view-sites dialog .choice { margin:0; padding:8px 10px; min-height:36px; user-select:none; overflow-wrap:anywhere; cursor:pointer; }
+#view-sites .choice:has(:checked) { background:var(--accent-soft); }
+#view-sites .choice:focus-within { outline:2px solid var(--page-blue); outline-offset:-2px; }
+#view-sites .choice input { flex:none; accent-color:var(--page-blue); }
+#view-sites .manual-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; margin:12px 0; }
+#view-sites .manual-row label { margin:0; }
+#view-sites .footer { position:sticky; bottom:0; justify-content:flex-end; padding:12px 22px; background:var(--page-surface); border-top:1px solid var(--page-border); }
+#view-sites .remove { margin-right:auto; color:var(--danger); }
+#view-sites .msg { margin:2px 22px 12px; color:var(--danger); }
+@media (prefers-reduced-motion:no-preference) {
+  #view-sites .sites button { transition:background-color 120ms ease-out; }
+}
+@media (max-width:780px) {
+  #view-sites .layout { grid-template-columns:minmax(0,1fr); gap:12px; }
+  #view-sites aside { display:flex; align-items:center; gap:12px; padding:10px 12px; }
+  #view-sites aside :is(.sites,.site-search,.no-match,.directory-count) { display:none; }
+  #view-sites #site-switch { display:block; flex:1; min-width:0; max-width:100%; height:44px; }
+  #view-sites .banner, #view-sites .bar { padding:16px; }
+  #view-sites .keys { padding:0 14px 16px; }
+  #view-sites dialog .choice, #view-sites button { min-height:44px; }
+}
