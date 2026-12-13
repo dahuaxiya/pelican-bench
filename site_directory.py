@@ -63,7 +63,8 @@ def update(data):
             raise ValueError("目录已更新，请刷新页面后重试")
         groups = groups_for(cfg)
         action = data.get("action")
-        group = groups.get(data.get("site_id"))
+        # 旧版页面新增时也会发送当前选中站点。新增必须分配新 ID，不能更新旧站点或清空它的 Key。
+        group = None if action == "site-add" else groups.get(data.get("site_id"))
         if action != "site-add" and group is None:
             raise ValueError("找不到站点")
         name = str(data.get("name") or "").strip()

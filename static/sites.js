@@ -153,14 +153,18 @@ function confirmRemoval(){
   query('.msg').textContent='';query('.remove').hidden=true;query('#save').textContent='确认删除';
   query('#cancel').focus();
 }
-/** 只在提交时改动选中站点的数据，同名模型在每把 Key 内独立去重。 */
+/** 提交当前草稿；新增站点不绑定左侧选中的已有站点。
+ * @param {SubmitEvent} event 站点或 Key 表单的原生提交事件
+ */
 async function submit(event){
   event.preventDefault();
   if(saving)return;
   const {kind,item,deleting}=editing;
   const isSite=kind==='站点', fields=event.currentTarget.elements;
   const action=(isSite?'site-':'key-')+(deleting?'delete':item?'edit':'add');
-  const payload={revision,action,site_id:current()?.id,key_id:isSite?null:item?.id};
+  const payload={revision,action};
+  if(action!=='site-add')payload.site_id=isSite?item.id:current()?.id;
+  if(!isSite&&item)payload.key_id=item.id;
   if(!deleting){
     payload.name=fields.label.value.trim();
     if(isSite){
