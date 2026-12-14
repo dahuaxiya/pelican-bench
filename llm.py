@@ -214,10 +214,11 @@ def stream_chat(
     model: str,
     prompt: str,
     *,
-    max_tokens: int = 8000,
-    temperature: float = 0.7,
+    max_tokens: int | None = 8000,
+    temperature: float | None = 0.7,
     timeout: int = 180,
     thinking_mode: str = "default",
+    reasoning_effort: str = "default",
     retry_stream_options: bool = True,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -234,15 +235,18 @@ def stream_chat(
     @param api_key 站点 key
     @param model 模型 id
     @param prompt 提示词
-    @param max_tokens 最大输出 token
-    @param temperature 采样温度
+    @param max_tokens 最大输出 token；None 使用上游默认值
+    @param temperature 采样温度；指纹检测传 None 以匹配参考采样条件
     @param timeout 超时秒数
     @param thinking_mode default 沿用站点默认；disabled/enabled 只覆盖 DeepSeek、GLM、Kimi
+    @param reasoning_effort default 沿用上游默认；low 只用于开启推理的 DeepSeek 模型
     @param retry_stream_options 是否允许兼容性补发；评测必须关闭，保证每个样本只请求一次
     @param cancel_event 可选停止信号；提供时使用可终止的请求进程，并按 timeout 限制整次调用
     @return 含正文、时延、用量和 error 的结果；无正文仍保留诊断指标，调用方须检查 error
     """
     import official_channels
+    if reasoning_effort not in ("default", "low"):
+        raise ValueError("无效的推理强度")
     channel = official_channels.adapter(base_url)
     if channel:
         # 任务入口已验证模型并保存条件；桌面客户端会刷新共享模型目录，不能中途据此拒绝已排队的模型。
@@ -250,19 +254,27 @@ def stream_chat(
     if cancel_event is not None:
         return _cancellable_chat({"base_url": base_url, "api_key": api_key, "model": model, "prompt": prompt,
                                   "max_tokens": max_tokens, "temperature": temperature, "timeout": timeout,
-                                  "thinking_mode": thinking_mode, "retry_stream_options": retry_stream_options}, cancel_event)
+                                  "thinking_mode": thinking_mode, "reasoning_effort": reasoning_effort,
+                                  "retry_stream_options": retry_stream_options}, cancel_event)
     url = _validate_base_url(base_url) + "/chat/completions"
     body: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": True,
         "stream_options": {"include_usage": True},
-        "max_tokens": max_tokens,
-        "temperature": temperature,
     }
+    # Dubias 依赖模型的默认输出分布；省略参数和向上游传 JSON null 的语义不同。
+    if max_tokens is not None:
+        body['max_tokens'] = max_tokens
+    if temperature is not None:
+        body['temperature'] = temperature
     # 这些模型使用 thinking.type；GPT/Claude 的推理参数不同，不能向所有模型盲发。
     # 不自动移除被拒绝的 thinking 参数重试，否则可能悄悄恢复推理并再次耗尽额度。
     body.update(thinking_parameters(model, thinking_mode))
+    if reasoning_effort == "low" and model.lower().startswith("deepseek-") and thinking_mode != "disabled":
+        # 强度参数仅在推理开启时有效；拒绝时直接报错，不降级成更贵的默认强度。
+        body["thinking"] = {"type": "enabled"}
+        body["reasoning_effort"] = "low"
 
     try:
         return _do_stream(url, api_key, body, timeout)
@@ -444,7 +456,7 @@ def _normalise_usage(usage: dict[str, Any], *, prompt_chars: int, output_chars: 
     @param usage 站点返回的 usage，可能为空
     @param prompt_chars 提示词字符数
     @param output_chars 正文和推理的总字符数，仅在站点缺失用量时估算
-    @return 含输入、输出、推理 token 和 estimated 的字典；未报告的推理 token 为 None
+    @return 含输入、输出、推理、缓存命中/未命中 token 的字典；缺失或无效缓存数为 None
     """
     def _as_int(value: Any) -> int | None:
         """读取可选 token 数，无法转换时返回 None。
@@ -461,6 +473,18 @@ def _normalise_usage(usage: dict[str, Any], *, prompt_chars: int, output_chars: 
     completion_tokens = _as_int(usage.get("completion_tokens"))
     details = usage.get("completion_tokens_details")
     reasoning_tokens = _as_int(details.get("reasoning_tokens")) if isinstance(details, dict) else None
+    prompt_details = usage.get("prompt_tokens_details")
+    cached_tokens = prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else None
+    if cached_tokens is None:
+        cached_tokens = usage.get("prompt_cache_hit_tokens")
+    # 缓存数属于输入的子集；缺失、估算或非法数不能显示成零命中，也不能重复加入总量。
+    if (type(cached_tokens) is not int or prompt_tokens is None or completion_tokens is None
+            or not 0 <= cached_tokens <= prompt_tokens):
+        cached_tokens = None
+    missed_tokens = prompt_tokens - cached_tokens if cached_tokens is not None else None
+    reported_miss = usage.get("prompt_cache_miss_tokens")
+    if reported_miss is not None and (type(reported_miss) is not int or reported_miss != missed_tokens):
+        cached_tokens = missed_tokens = None
     if prompt_tokens is not None and completion_tokens is not None:
         total = _as_int(usage.get("total_tokens"))
         return {
@@ -469,6 +493,8 @@ def _normalise_usage(usage: dict[str, Any], *, prompt_chars: int, output_chars: 
             "total_tokens": total if total is not None else prompt_tokens + completion_tokens,
             "estimated": False,
             "reasoning_tokens": reasoning_tokens,
+            "cached_prompt_tokens": cached_tokens,
+            "uncached_prompt_tokens": missed_tokens,
         }
 
     est_prompt = max(1, round(prompt_chars / 4))
@@ -479,6 +505,8 @@ def _normalise_usage(usage: dict[str, Any], *, prompt_chars: int, output_chars: 
         "total_tokens": est_prompt + est_completion,
         "estimated": True,
         "reasoning_tokens": reasoning_tokens,
+        "cached_prompt_tokens": cached_tokens,
+        "uncached_prompt_tokens": missed_tokens,
     }
 
 
@@ -489,7 +517,14 @@ def _request_worker() -> None:
     """
     try:
         request = json.load(sys.stdin)
-        response = stream_chat(**request)
+        # 多轮测速沿用同一套进程回收和绝对超时；子进程只接收服务端构造的一轮请求。
+        if request.pop("agent_probe", False):
+            # 文件按 __main__ 启动；复用当前模块，避免插件再次 import 后异常类型不同。
+            sys.modules.setdefault("llm", sys.modules[__name__])
+            import agent_probe
+            response = agent_probe.exchange(**request)
+        else:
+            response = stream_chat(**request)
         result = {"kind": "response", "response": response}
     except LLMError as exc:
         result = {"kind": "service_error", "message": str(exc)}

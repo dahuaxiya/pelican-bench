@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="/static/availability.css">
 <link rel="stylesheet" href="/static/health.css">
 <link rel="stylesheet" href="/static/sites.css">
+<link rel="stylesheet" href="/static/fingerprint.css">
 </head>
 <body>
 <a class="skip-link" href="#main">跳到内容</a>
@@ -23,6 +24,7 @@
     <span class="nav-caption">评测</span>
     <a class="tab active" data-view="home" href="#home" aria-current="page"><i data-lucide="layout-grid" aria-hidden="true"></i><span>模型画廊</span></a>
     <a class="tab" data-view="iq" href="#iq"><i data-lucide="brain" aria-hidden="true"></i><span>IQ 评测</span></a>
+    <a class="tab" data-view="fingerprint" href="#fingerprint"><i data-lucide="fingerprint" aria-hidden="true"></i><span>模型检测</span></a>
     <a class="tab" href="/static/engineering.html"><i data-lucide="code-xml" aria-hidden="true"></i><span>工程评测</span></a>
     <a class="tab" data-view="performance" href="#performance"><i data-lucide="gauge" aria-hidden="true"></i><span>性能测评</span></a>
     <a class="tab" data-view="health" href="#health"><i data-lucide="heart-pulse" aria-hidden="true"></i><span>健康检查</span></a>
@@ -38,6 +40,44 @@
 </header>
 
 <main id="main" tabindex="-1">
+  <section id="view-fingerprint" class="view hidden" aria-labelledby="fp-title">
+    <div class="page-heading"><div><h2 id="fp-title">模型检测</h2><p class="page-description">用数字指纹比较渠道的实际回答与 Dubias 参考样本。</p></div></div>
+    <div class="bench-tabs" role="group" aria-label="模型检测视图"><button id="fp-detect-tab" type="button" aria-pressed="true">检测模型</button><button id="fp-board-tab" type="button" aria-pressed="false">站点真实度榜</button></div>
+    <div id="fp-detect-pane">
+    <form id="fp-form" class="fp-card">
+      <div class="fp-controls">
+        <label class="fp-channel">站点 / Key<select id="fp-site"></select></label>
+        <fieldset id="fp-model"><legend>待测模型 <small>可多选</small></legend><div id="fp-options"></div></fieldset>
+        <div id="fp-selected" aria-label="已选模型"></div>
+        <label style="flex-direction:row;align-items:center;grid-column:1/-1"><input type="checkbox" id="fp-auto-retry">临时故障自动重试一次（可能额外计费）</label>
+      </div>
+      <div class="fp-actions"><small id="fp-budget">每个模型最多请求 3 次，按所选渠道计费。</small><button id="fp-stop" type="button" hidden>停止本轮</button><button class="primary" id="fp-start" disabled>开始检测</button></div>
+    </form>
+    <section id="fp-results-panel" aria-labelledby="fp-results-title" hidden>
+      <div class="fp-section-head"><h3 id="fp-results-title">检测结果</h3><span id="fp-status" role="status"></span><button id="fp-retry" type="button" hidden></button></div>
+      <p class="fp-evidence">点一行查看候选排名和采样明细。库内概率只比较参考库中的模型，不代表模型保真的概率。</p>
+      <div class="fp-result-filters">
+        <label>结果站点<select id="fp-result-site"><option value="">全部站点</option></select></label>
+        <label>采样结果<select id="fp-result-state"><option value="">全部结果</option><option value="success">仅成功</option><option value="incomplete">仅失败或不完整</option></select></label>
+      </div>
+      <template id="fp-column">
+        <section class="fp-lane"><h4></h4>
+          <div class="fp-result-columns" aria-hidden="true"><span>待测模型</span><span>站点 / Key</span><span>第一候选 / 状态</span><span>有效样本</span><span>库内概率</span></div>
+          <div class="fp-rows"></div><p class="fp-empty">暂无符合条件的模型</p>
+        </section>
+      </template>
+      <div id="fp-result"></div>
+    </section>
+    <details class="fp-card"><summary id="fp-library-title">参考样本库</summary><label class="fp-search">搜索模型或家族<input type="search" id="fp-search"></label><div class="fp-scroll"><table><thead><tr><th>模型</th><th>家族</th><th>样本数</th></tr></thead><tbody id="fp-library"></tbody></table></div><small>来源：<a href="https://github.com/Ikaleio/dubias/tree/6913114843149bbb7fee88e487f3a8dbd933fd17" target="_blank" rel="noreferrer">Dubias · 69131148</a></small></details>
+    </div>
+    <section id="fp-board-pane" hidden aria-labelledby="fp-board-heading">
+      <h3 id="fp-board-heading">站点模型指纹一致率</h3>
+      <p class="fp-evidence">按一致项占可判定项的比例排名。同一 Key 下的同一模型只取最近一次完成的检测。展开站点可核对每项结果。</p>
+      <details class="fp-board-rule"><summary>哪些结果计入排名？</summary><p>需要 3 条有效样本、声明模型在参考库中，且第一候选的库内概率达到 90%。第一候选与声明一致记为一致，指向其他参考模型记为不一致。只能匹配到合并参考组、证据不足或库中未收录的项目单列。指纹只能反映回答特征相似程度。</p></details>
+      <p id="fp-board-state" role="status"></p><div id="fp-board-list"></div>
+    </section>
+    <p id="fp-error" role="alert"></p>
+  </section>
   <section id="view-sites" class="view hidden" aria-labelledby="directory-heading">
     <div class="page-heading"><div><h2 id="directory-heading">站点管理</h2><p class="page-description" id="directory-summary">管理站点、访问 Key 和各自的可用模型。</p></div><button class="primary" id="addSite" data-icon="plus" disabled>添加站点</button></div>
     <div class="layout">
@@ -439,6 +479,7 @@
 <script src="/static/chatgpt.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/iq.js"></script>
+<script type="module" src="/static/sites.js"></script>
+<script type="module" src="/static/fingerprint.js"></script>
 </body>
 </html>
-<script type="module" src="/static/sites.js"></script>

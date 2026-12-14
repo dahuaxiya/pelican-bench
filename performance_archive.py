@@ -1,11 +1,38 @@
-"""性能测评按批次保存；对比视图只使用已结束批次的有效长输出成绩。"""
+"""基础榜保留最近有效长输出；编程榜按协议和负载分组，保留失败与取消。"""
 import copy
 import json
 import math
 from pathlib import Path
 import re
+import statistics
 import threading
 import time
+
+from agent_probe import PROFILES, gradient_performance, text_performance
+
+
+def agent_summary(rows, gradient=False):
+    """按同一档位、协议、并发、站点和模型统计；未通过的轨迹不参与耗时分位数。
+
+    @param rows 最近在前的已结束记录，包括部分失败、重试与用户取消
+    @return 完整轨迹耗时和通过次数；未完成样本仍可从历史展开
+    """
+    valid = [row for row in rows if row["status"] != "cancelled"]
+    passed = [row for row in valid if row["status"] == "success"]
+    totals = sorted(row["metrics"]["total_seconds"] for row in passed)
+    actions = [row["metrics"]["action_seconds"] for row in passed if row["metrics"].get("action_seconds") is not None]
+    # 部分轨迹也可能有有效的正文测量；保留速度，但仍按未通过统计整条轨迹。
+    texts = text_performance([sample for row in valid for sample in (row.get("metrics") or {}).get("samples", [])])
+    # 样本少时不用最大值冒充有代表性的尾延迟。取消单列，不计为服务故障。
+    metrics = {"total_seconds": statistics.median(totals) if totals else None,
+               "p95_seconds": totals[math.ceil(len(totals) * .95) - 1] if len(totals) >= 20 else None,
+               "action_seconds": statistics.median(actions) if actions else None, **texts}
+    if gradient:
+        metrics["gradient"] = gradient_performance(
+            [sample for row in valid for sample in (row.get("metrics") or {}).get("samples", [])])
+    return {**rows[0], "attempts": len(rows), "count": len(valid), "success": len(passed),
+            "latest_status": rows[0]["status"], "within_60": sum(value <= 60 for value in totals),
+            "metrics": metrics}
 
 
 class ProbeArchive:
@@ -73,6 +100,10 @@ class ProbeArchive:
                 "reason", "response_model", "started_at", "finished_at", "duration_seconds", "recovery_seconds"
             ) if key in row}
             item["site"] = item.get("site") or run.get("site") or "未记录站点"
+            metrics = item.get("metrics") or {}
+            if run["mode"] in PROFILES and "samples" in metrics:
+                # 旧记录已经有原始观测，重新读入时即可补出汇总，无需再发请求。
+                metrics.update(text_performance(metrics["samples"]))
             run["rows"].append(item)
         return run
 
@@ -125,8 +156,9 @@ class ProbeArchive:
         with self.lock:
             return copy.deepcopy(self.runs.get(run_id))
 
-    def listing(self, view="compare", site="", model="", concurrency="", sort="speed", page=1, page_size=20):
-        """筛选、去重、排序后再分页；较新的失败或未结束批次不能替换有效成绩。
+    def listing(self, view="compare", site="", model="", concurrency="", sort="speed", page=1, page_size=20,
+                profile="", days=""):
+        """筛选、分组、排序后再分页；编程轨迹的完成率与基础榜吞吐禁止混排。
 
         Args:
             view: compare 为最新有效测速成绩，history 为完整批次历史。
@@ -136,6 +168,8 @@ class ProbeArchive:
             sort: speed、latency 或 recent；未知数值始终排最后。
             page: 从 1 开始的页码，超过末页时回到末页。
             page_size: 每页 1 到 100 项。
+            profile: 编程测试档位及协议；空值保留旧版对比榜和完整历史。
+            days: 可选滚动窗口，空值表示不限时间。
         Returns:
             当前页、筛选选项、总数和持久化错误，不返回模型正文。
         """
@@ -146,14 +180,19 @@ class ProbeArchive:
             raise ValueError("无效的页码或每页数量")
         if concurrency and not 1 <= int(concurrency) <= 200:
             raise ValueError("无效的并发筛选")
+        if (profile and profile not in PROFILES) or days not in ("", "1", "7", "30"):
+            raise ValueError("无效的编程档位或时间范围")
         with self.lock:
             runs = sorted(self.runs.values(), key=lambda run: (run["started_at"], run["id"]), reverse=True)
+            cutoff = time.time() - int(days) * 86400 if days else 0
+            if profile or days:
+                runs = [run for run in runs if (not profile or run["mode"] == profile) and run["started_at"] >= cutoff]
             facets = {
                 "sites": sorted({row["site"] for run in runs for row in run["rows"]}),
                 "models": sorted({row["model"] for run in runs for row in run["rows"]}),
                 "concurrencies": sorted({run["concurrency"] for run in runs if run.get("concurrency")}),
             }
-            entries, latest, counts = [], {}, {}
+            entries, latest, counts, groups = [], {}, {}, {}
             for run in runs:
                 if concurrency and str(run.get("concurrency", "")) != str(concurrency):
                     continue
@@ -169,7 +208,15 @@ class ProbeArchive:
                         "models": [row["model"] for row in run["rows"]],
                     })
                     continue
-                if run["mode"] != "performance" or run["status"] not in ("completed", "cancelled"):
+                if run["status"] not in ("completed", "cancelled"):
+                    continue
+                if profile:
+                    for row in rows:
+                        key = (row["site"], row["model"], run["concurrency"])
+                        groups.setdefault(key, []).append({**row, "tested_at": run["started_at"],
+                                                           "concurrency": run["concurrency"]})
+                    continue
+                if run["mode"] != "performance":
                     continue
                 for row in rows:
                     key = (row["site"], row["model"])
@@ -182,7 +229,18 @@ class ProbeArchive:
                             and math.isfinite(speed) and speed > 0 and not metrics.get("sample_short")):
                         entries.append({**row, "run_id": run["id"], "tested_at": run["started_at"],
                                         "concurrency": run.get("concurrency"), "timeout_seconds": run.get("timeout_seconds")})
-            if view == "compare":
+            if view == "compare" and profile:
+                entries = [agent_summary(group, gradient=profile == "agent_gradient_responses")
+                           for group in groups.values()]
+                if sort == "recent":
+                    entries.sort(key=lambda item: -item["tested_at"])
+                elif sort == "latency":
+                    entries.sort(key=lambda item: (item["metrics"]["ttft_seconds"] is None,
+                                                   item["metrics"]["ttft_seconds"] or 0))
+                else:
+                    entries.sort(key=lambda item: (item["metrics"]["end_to_end_tokens_per_second"] is None,
+                                                   -(item["metrics"]["end_to_end_tokens_per_second"] or 0)))
+            elif view == "compare":
                 unique = {}
                 for entry in entries:
                     key = (entry["site"], entry["model"])
@@ -200,5 +258,5 @@ class ProbeArchive:
             return copy.deepcopy({"items": entries[(page - 1) * page_size:page * page_size],
                 "total": total, "page": page, "page_size": page_size, "facets": facets,
                 "max_speed": max((item["metrics"]["end_to_end_tokens_per_second"] for item in entries), default=0)
-                    if view == "compare" else 0,
+                    if view == "compare" and not profile else 0,
                 "active": any(run["status"] in ("running", "stopping") for run in runs), "storage_error": self.error})

@@ -7,7 +7,8 @@
   if (!host || !tabs || !probe) { return; }
   let view = 'compare', visible = false, page = 1, sequence = 0, timer;
   let data = null, loading = false, error = '';
-  const filters = { site: '', model: '', concurrency: '', sort: 'speed' };
+  const filters = { site: '', model: '', concurrency: '', sort: 'speed', profile: '', days: '' };
+  const profiles = window.AgentBench?.profiles || {};
   const details = new Map();
   const states = { running: '运行中', stopping: '停止中', completed: '已结束', cancelled: '已停止',
     success: '成功', failed: '失败', queued: '排队中' };
@@ -89,12 +90,18 @@
       const option = el('option', text); option.value = value; select.append(option);
     }
     select.value = filters[name];
-    select.addEventListener('change', () => { filters[name] = select.value; page = 1; load(); });
+    select.addEventListener('change', () => {
+      filters[name] = select.value;
+      // 档位切换后清掉旧行，避免网络返回前将基础吞吐解释成编程耗时。
+      if (name === 'profile') { data = null; filters.sort = 'speed'; }
+      page = 1; load();
+    });
     label.append(select); return label;
   }
 
   /** 选择一条成绩的历史；站点与模型共同限定，避免把同名模型混成一个来源。 */
   function showHistory(row) {
+    if (filters.profile) { filters.concurrency = String(row.concurrency); }
     filters.site = row.site; filters.model = row.model; selectView('history');
   }
 
@@ -102,7 +109,12 @@
   function comparison() {
     const wrap = el('div', null, 'performance-table-wrap'), table = el('table', null, 'performance-table');
     const head = el('thead'), headings = el('tr');
-    for (const title of ['排名 / 模型', '站点', '端到端吞吐', '首字延迟', '并发上限', '测试时间', '历史']) {
+    const gradientProfile = filters.profile === 'agent_gradient_responses';
+    const titles = filters.profile
+      ? ['排名 / 模型', '站点', ...(gradientProfile ? ['输入梯度（TTFT / Token/s / 缓存）'] : []),
+        'Token/s（P50）', '首字延迟（P50）', '通过 / 参测', '60s 内通过', '通过耗时 P50 / P95', '并发上限', '最近测试', '历史']
+      : ['排名 / 模型', '站点', '端到端吞吐', '首字延迟', '并发上限', '测试时间', '历史'];
+    for (const title of titles) {
       const cell = el('th', title); cell.scope = 'col'; headings.append(cell);
     }
     head.append(headings); table.append(head);
@@ -110,16 +122,33 @@
     data.items.forEach((row, index) => {
       const tr = el('tr'), identity = el('td');
       identity.append(el('span', (page - 1) * data.page_size + index + 1, 'performance-rank'), el('strong', row.model));
-      const speed = el('td'), value = row.metrics.end_to_end_tokens_per_second;
-      speed.append(el('strong', metric(value, ' tokens/s')));
-      const bar = el('span', null, 'capacity-bar'), fill = el('span');
-      fill.style.width = Math.min(100, value / (data.max_speed || value) * 100) + '%'; bar.append(fill); speed.append(bar);
+      tr.append(identity, el('td', row.site));
+      if (filters.profile) {
+        if (gradientProfile) {
+          const curve = el('td'), series = row.metrics.gradient || [];
+          for (const point of series) {
+            curve.append(el('small', `${point.size}K · ${metric(point.ttft_seconds, 's')} · `
+              + `${metric(point.end_to_end_tokens_per_second, ' token/s')} · 缓存 ${point.cached_input_tokens ?? '—'}`));
+          }
+          if (!series.length) { curve.textContent = '暂无完整梯度样本'; }
+          tr.append(curve);
+        }
+        tr.append(el('td', metric(row.metrics.end_to_end_tokens_per_second, ' tokens/s')),
+          el('td', metric(row.metrics.ttft_seconds, 's')), el('td', `${row.success} / ${row.count}`),
+          el('td', `${row.within_60} / ${row.count}`),
+          el('td', metric(row.metrics.total_seconds, 's') + ' / ' + metric(row.metrics.p95_seconds, 's')));
+      } else {
+        const speed = el('td'), value = row.metrics.end_to_end_tokens_per_second;
+        speed.append(el('strong', metric(value, ' tokens/s')));
+        const bar = el('span', null, 'capacity-bar'), fill = el('span');
+        fill.style.width = Math.min(100, value / (data.max_speed || value) * 100) + '%'; bar.append(fill); speed.append(bar);
+        tr.append(speed, el('td', metric(row.metrics.ttft_seconds, 's')));
+      }
       const when = el('td', date(row.tested_at), 'performance-time');
       if (row.latest_status !== 'success') { when.append(el('small', '最近一次' + (states[row.latest_status] || row.latest_status))); }
       if (row.capacity_detected) { when.append(el('small', '本次曾出现容量不足')); }
       const history = el('td'); history.append(button(row.attempts + ' 次', () => showHistory(row), 'performance-history-link'));
-      tr.append(identity, el('td', row.site), speed, el('td', metric(row.metrics.ttft_seconds, 's')),
-        el('td', row.concurrency ?? '未记录'), when, history); body.append(tr);
+      tr.append(el('td', row.concurrency ?? '未记录'), when, history); body.append(tr);
     });
     table.append(body); wrap.append(table); return wrap;
   }
@@ -135,7 +164,8 @@
         + ' · 单项时限 ' + (run.timeout_seconds ?? '未记录') + ' 秒', 'capacity-note'));
       const wrap = el('div', null, 'performance-table-wrap'), table = el('table', null, 'performance-table');
       const headings = el('tr');
-      for (const title of ['模型 / 站点', '状态', '吞吐', '首字延迟', '总耗时', '输出 token']) { headings.append(el('th', title)); }
+      const agent = profiles[run.mode];
+      for (const title of ['模型 / 站点', '状态', agent ? 'Token/s（P50）' : '吞吐', agent ? '首字延迟（P50）' : '首字延迟', '总耗时', '输出 token']) { headings.append(el('th', title)); }
       const thead = el('thead'); thead.append(headings); table.append(thead);
       const body = el('tbody');
       for (const row of value.rows) {
@@ -148,6 +178,12 @@
         tr.append(who, status, el('td', metric(metrics.end_to_end_tokens_per_second, ' tokens/s')),
           el('td', metric(metrics.ttft_seconds, 's')), el('td', metric(row.duration_seconds, 's')),
           el('td', metrics.output_tokens ?? '—')); body.append(tr);
+        if (agent && metrics.samples) {
+          const detail = el('tr'), cell = el('td'), fold = el('details'); cell.colSpan = 6;
+          fold.append(el('summary', `查看 ${metrics.samples.length} 次请求`),
+            window.AgentBench.trajectory(metrics, { model: row.model, wire: agent.wire }));
+          cell.append(fold); detail.append(cell); body.append(detail);
+        }
       }
       table.append(body); wrap.append(table); panel.append(wrap);
       const link = el('a', '下载本轮 JSON'); link.href = '/api/probe/history/' + encodeURIComponent(run.id);
@@ -164,7 +200,7 @@
       const item = el('details', null, 'performance-run'); item.dataset.id = run.id;
       const summary = el('summary'), title = el('div');
       title.append(el('strong', date(run.started_at)), el('small', run.sites.join(' · ')));
-      summary.append(title, el('span', run.mode === 'performance' ? '输出测速' : '容量检测'),
+      summary.append(title, el('span', profiles[run.mode]?.title || (run.mode === 'performance' ? '输出测速' : '容量检测')),
         el('span', states[run.status] || run.status), el('span', run.success + '/' + run.total + ' 成功'),
         el('span', '并发 ' + (run.concurrency ?? '未记录')));
       const chevron = window.BenchUI?.icon('chevron-down');
@@ -183,17 +219,21 @@
     const expanded = new Set([...host.querySelectorAll('details[open]')].map(item => item.dataset.id));
     host.replaceChildren();
     const toolbar = el('div', null, 'performance-filters'), facets = data?.facets || {};
+    toolbar.append(selector('profile', '测试类型', [['', view === 'compare' ? '输出测速' : '全部类型'],
+      ...Object.entries(profiles).map(([key, profile]) => [key, profile.title])]),
+    selector('days', '时间范围', [['', '全部时间'], ['1', '最近 24 小时'], ['7', '最近 7 天'], ['30', '最近 30 天']]));
     toolbar.append(selector('site', '成绩站点', [['', '全部站点'], ...(facets.sites || [filters.site]).filter(Boolean).map(v => [v, v])]),
       selector('model', '成绩模型', [['', '全部模型'], ...(facets.models || [filters.model]).filter(Boolean).map(v => [v, v])]),
       selector('concurrency', '并发条件', [['', '全部并发'], ...(facets.concurrencies || [filters.concurrency]).filter(Boolean).map(v => [String(v), String(v)])]));
     if (view === 'compare') {
-      toolbar.append(selector('sort', '成绩排序', [['speed', '吞吐从高到低'], ['latency', '首字从快到慢'], ['recent', '最近测试']]));
+      toolbar.append(selector('sort', '成绩排序', [['speed', 'Token/s 从高到低'],
+        ['latency', '首字从快到慢'], ['recent', '最近测试']]));
     }
     const refresh = button(loading ? '正在读取…' : '刷新成绩', load, 'performance-refresh'); refresh.disabled = loading;
     const icon = window.BenchUI?.icon('refresh-cw');
     if (icon) { refresh.replaceChildren(icon); refresh.setAttribute('aria-label', '刷新成绩'); refresh.title = '刷新成绩'; }
     toolbar.append(refresh); host.append(toolbar);
-    const status = el('p', error || (data ? (view === 'compare' ? '最新有效成绩 · ' : '历史批次 · ')
+    const status = el('p', error || (data ? (view === 'compare' ? filters.profile ? '编程轨迹 · 排除取消，失败计入分母，满 20 次通过才显示 P95 · ' : '最新有效成绩 · ' : '历史批次 · ')
       + data.total + ' 项' + (data.active ? ' · 有测试正在运行' : '') : '正在读取历史记录…'), 'performance-library-status');
     status.setAttribute('role', error ? 'alert' : 'status'); host.append(status);
     if (data?.storage_error) { const warning = el('p', data.storage_error); warning.setAttribute('role', 'alert'); host.append(warning); }

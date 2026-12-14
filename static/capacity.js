@@ -6,10 +6,131 @@
   let sites = [], siteSelected = '', catalogBusy = false, catalogError = '', catalogVersion = 0;
   let pageVisible = true, pageLoading = false;
   const targets = new Map();
+  const officialStandardRates = new Map([
+    ['gpt-6.3-astra', { input: 8, cached: 0.4, output: 40 }],
+    ['gpt-6.2-sol', { input: 2, cached: 0.1, output: 10 }]
+  ]);
+  const standardInputLimit = 272000;
+  const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 7 });
   let selectionInitialized = false, batchLoading = false, selectionError = '';
   let modelFilter = '', resultSort = 'original';
   const concurrencyByMode = { performance: 32, capacity: 2 };
   const active = () => ['running', 'stopping'].includes(state.status);
+  const protocols = { responses: 'Codex · Responses', messages: 'Claude Code · Messages', chat: '通用 · Chat Completions' };
+  const levels = { light: '轻度测试', heavy: '重度测试', extended: '重度测试 + 128K',
+    gradient: '输入梯度 8K–160K' };
+  const profiles = {};
+  let protocol = 'responses';
+  for (const [level, name] of Object.entries(levels)) {
+    for (const [wire, title] of Object.entries(protocols)) {
+      if (level === 'gradient' && wire !== 'responses') { continue; }
+      const key = `agent_${level}_${wire}`;
+      profiles[key] = { level, wire, title: `${name} · ${title}` };
+      concurrencyByMode[key] = 1;
+    }
+  }
+
+  /** 预估整个已选批次，不能把目标档位当成已计费的精确 token。
+   * @param {string} level 轻度、重度或附带 128K 的重度档。
+   * @return {string} 包含重试上限的请求预算。
+   */
+  function budget(level) {
+    const count = targets.size || (sites.length ? 0 : 1);
+    const [rounds, limit, input] = { light: [4, 4, 52], heavy: [26, 32, 652],
+      extended: [29, 35, 1036], gradient: [7, 7, 504] }[level];
+    return `${count} 个模型 × ${rounds} 轮，最多 ${count * limit} 次请求。计划输入约 ${count * input}K token`
+      + '（不含模板和重试），单次限时 180 秒。';
+  }
+
+  /** 按 Responses 官方 Standard 价估算一条请求，不推断中转站实扣。
+   * @param {string} model 请求的完整模型名，不猜测站点别名。
+   * @param {object} sample 上游回报的用量，输出已含推理 token。
+   * @return {number|null} 美元费用；无已核实价格或用量不完整时返回 null。
+   */
+  function officialCost(model, sample) {
+    const rate = officialStandardRates.get(model);
+    const { input_tokens: input, cached_input_tokens: cached, output_tokens: output } = sample;
+    // 缓存缺失不能当作零；非 Standard 档也不能沿用短上下文单价。
+    if (!rate || ![input, cached, output].every(value => Number.isSafeInteger(value) && value >= 0)
+      || cached > input || input >= standardInputLimit) { return null; }
+    return ((input - cached) * rate.input + cached * rate.cached + output * rate.output) / 1_000_000;
+  }
+
+  /** 将单次请求、重试及失败按时间顺序列出，所有缺失测量均保留为未知。
+   * @param {object} metrics 后端脱敏快照或历史记录。
+   * @param {object} context 可选的当前模型与测试协议；只有 Responses 使用此处的官方计价。
+   * @return {HTMLElement} 可横向滚动的明细。
+   */
+  function trajectory(metrics, context = {}) {
+    const showCost = context.wire === 'responses';
+    const wrap = node('div', null, 'performance-table-wrap');
+    const seconds = value => Number.isFinite(value) ? value.toFixed(2) + 's' : '—';
+    wrap.append(node('p', `首试通过 ${metrics.first_passed}/${metrics.expected} · 最终通过 ${metrics.passed}/${metrics.expected}`
+      + ` · 重试 ${metrics.retries} 次 · 总耗时 ${seconds(metrics.total_seconds)}`, 'capacity-note'));
+    const table = node('table', null, 'performance-table agent-steps'), head = node('tr');
+    for (const label of ['步骤 / 目标', '状态', '本机耗时', '可执行', '首字', '首工具', '响应头', '输入 / 缓存', '输出 token',
+      ...(showCost ? ['官方估算（USD）'] : []),
+      '端到端 token/s', '请求体', '最长停顿', '停顿 ≥1s']) { head.append(node('th', label)); }
+    const header = node('thead'); header.append(head); table.append(header);
+    const body = node('tbody');
+    let known = 0, subtotal = 0;
+    for (const sample of metrics.samples) {
+      const row = node('tr');
+      const cell = node('td', `${sample.index}. ${sample.stage} · ${sample.size}K`);
+      cell.append(node('small', sample.step + (sample.retry ? ' · 重试' : '')));
+      const status = node('td', sample.ok ? '通过' : sample.error); status.dataset.status = sample.ok ? 'success' : 'failed';
+      row.append(cell, status);
+      for (const key of ['elapsed_seconds', 'action_seconds', 'ttft_seconds', 'first_tool_seconds', 'ttfb_seconds']) {
+        row.append(node('td', seconds(sample[key])));
+      }
+      row.append(node('td', `${sample.input_tokens ?? '—'} / ${sample.cached_input_tokens ?? '—'}`),
+        node('td', String(sample.output_tokens ?? '—')));
+      if (showCost) {
+        const cost = officialCost(context.model, sample);
+        if (cost !== null) { subtotal += cost; known++; }
+        row.append(node('td', cost === null ? '—' : usd.format(cost)));
+      }
+      row.append(node('td', sample.step === 'text' && sample.output_tokens && sample.response_seconds > 0
+          ? (sample.output_tokens / sample.response_seconds).toFixed(2) : '—'),
+        node('td', sample.request_bytes ? (sample.request_bytes / 1024).toFixed(1) + ' KiB' : '—'),
+        node('td', seconds(sample.max_gap_seconds)), node('td', String(sample.stalls ?? '—')));
+      body.append(row);
+    }
+    if (showCost && metrics.samples.length) {
+      const costNote = node('p', null, 'capacity-note');
+      const source = node('a', 'OpenAI Standard 价');
+      source.href = 'https://openai.com/api/pricing/';
+      const coverage = `${known}/${metrics.samples.length} 次请求可估算`;
+      costNote.append(known ? `官方估算${known === metrics.samples.length ? '小计' : '（仅已知）'}：${usd.format(subtotal)} · ` : '',
+        coverage, ' · 按', source, '和接口回报用量计算，非站点实扣。缺用量、未收录单价或输入达到 272,000 token 时显示 —。');
+      wrap.append(costNote);
+    }
+    table.append(body); wrap.append(table);
+    if (metrics.gradient?.length) {
+      const gradient = node('table', null, 'performance-table agent-gradient'), gradientHead = node('tr');
+      for (const label of ['输入目标', '实际输入 token', '缓存读取 token', '首字', '端到端 token/s']) {
+        gradientHead.append(node('th', label));
+      }
+      const gradientHeader = node('thead'); gradientHeader.append(gradientHead); gradient.append(gradientHeader);
+      const gradientBody = node('tbody');
+      for (const point of metrics.gradient) {
+        const row = node('tr');
+        row.append(node('td', `${point.size}K`),
+          node('td', point.input_tokens ?? '—'), node('td', point.cached_input_tokens ?? '—'),
+          node('td', seconds(point.ttft_seconds)),
+          node('td', Number.isFinite(point.end_to_end_tokens_per_second)
+            ? point.end_to_end_tokens_per_second.toFixed(2) : '—'));
+        gradientBody.append(row);
+      }
+      gradient.append(gradientBody);
+      wrap.prepend(gradient);
+      wrap.prepend(node('p', '输入梯度：每个点按该档成功请求的中位数计算。缓存读取 0 表示未命中，— 表示接口未回报。', 'capacity-note'));
+    }
+    wrap.append(node('p', '可执行：工具参数完整且通过校验。首字只计正文，停顿只计正文增量之间的间隔。— 表示未观测。', 'capacity-note'));
+    return wrap;
+  }
+
+  window.AgentBench = { profiles, trajectory };
 
   /** 使用站点和模型共同标识测试项，避免不同渠道的同名模型互相覆盖。
    * @param {string} site 已配置站点名。
@@ -18,10 +139,15 @@
    */
   function targetKey(site, model) { return JSON.stringify([site || '', model]); }
 
-  /** 构造纯文本节点，模型名和错误信息都不作为 HTML 解释。 */
+  /** 构造纯文本节点，保留实测零值且不解释上游文本中的 HTML。
+   * @param {string} tag 调用方指定的元素类型。
+   * @param {string|number|null} text 要展示的值，只有 null 或 undefined 不填文字。
+   * @param {string} className 可选样式类。
+   * @return {HTMLElement} 尚未插入页面的元素。
+   */
   function node(tag, text, className) {
     const el = document.createElement(tag);
-    if (text) { el.textContent = text; }
+    if (text != null) { el.textContent = String(text); }
     if (className) { el.className = className; }
     return el;
   }
@@ -144,12 +270,19 @@
     const searchPosition = searchFocused ? document.activeElement.selectionStart : null;
     const controls = node('section', null, 'capacity-setup'); controls.setAttribute('aria-label', '测试范围');
     const results = node('section', null, 'capacity-results'); results.setAttribute('aria-label', '测试结果');
+    const profile = profiles[mode], agentRun = profiles[state.mode];
     // 先在离线节点中构建两列。旧实现清空后设置 scrollTop 会触发布局，
     // 此时结果列还不存在，浏览器按临时变短的页面把用户滚动位置截到顶部。
     controls.append(node('h3', '测试范围'));
     const modes = node('div', null, 'capacity-modes');
     modes.setAttribute('role', 'group'); modes.setAttribute('aria-label', '检测模式');
-    for (const [value, title] of [['performance', '输出测速'], ['capacity', '容量检测']]) {
+    const choices = [['performance', '输出测速'], ['capacity', '容量检测']];
+    if (sites.length) {
+      choices.unshift(['agent_gradient_responses', '输入梯度'],
+        [`agent_${profile?.level === 'extended' ? 'extended' : 'heavy'}_${protocol}`, '重度测试'],
+        [`agent_light_${protocol}`, '轻度测试']);
+    }
+    for (const [value, title] of choices) {
       const option = node('button', title); option.type = 'button';
       option.setAttribute('aria-pressed', String(mode === value)); option.disabled = busy || active() || batchLoading;
       option.addEventListener('click', () => { mode = value; render(); }); modes.append(option);
@@ -175,12 +308,15 @@
       select.value = selected; select.disabled = busy || active() || catalogBusy || !models.length;
       select.addEventListener('change', () => { selected = select.value; }); actions.append(select);
     }
-    const run = node('button', busy ? '正在提交…' : active() ? '检测中…' : mode === 'performance' ? '开始测速' : '快速检测');
+    const run = node('button', busy ? '正在提交…' : active() ? '检测中…' : profile ? '开始编程测试' : mode === 'performance' ? '开始测速' : '快速检测');
     run.type = 'button'; run.dataset.icon = 'activity';
     run.className = 'primary capacity-launch'; decorateButton(run, active() || busy ? 'loader-circle' : 'play');
-    run.disabled = busy || active() || catalogBusy || batchLoading || (sites.length ? !targets.size : !models.length);
+    const hasBuiltin = profile && [...targets.values()].some(target => sites.some(site => site.name === target.site && site.builtin));
+    run.disabled = busy || active() || catalogBusy || batchLoading || hasBuiltin || (sites.length ? !targets.size : !models.length);
     run.addEventListener('click', () => {
       if (!concurrencyInput.reportValidity()) { return; }
+      if (profile && (profile.level !== 'light' || targets.size > 1)
+          && !window.confirm(`${profile.title}\n${budget(profile.level)}\n将使用所选站点的额度，确认开始？`)) { return; }
       const concurrency = Number(concurrencyInput.value);
       update('', sites.length ? { targets: [...targets.values()], mode, concurrency }
         : { model: selected, mode, concurrency });
@@ -198,7 +334,32 @@
       stop.className = 'danger'; decorateButton(stop, 'square');
       stop.addEventListener('click', () => update('/cancel', {})); runActions.append(stop);
     }
-    controls.append(modes, actions);
+    controls.append(modes);
+    if (profile) {
+      const settings = node('div', null, 'agent-settings');
+      const protocolLabel = node('label', '编程协议');
+      const select = node('select'); select.setAttribute('aria-label', '编程协议'); select.disabled = busy || active();
+      for (const [key, title] of Object.entries(protocols)) {
+        if (profile.level === 'gradient' && key !== 'responses') { continue; }
+        const option = node('option', title); option.value = key; select.append(option);
+      }
+      select.value = profile.wire;
+      select.disabled = busy || active() || profile.level === 'gradient';
+      select.addEventListener('change', () => { protocol = select.value; mode = `agent_${profile.level}_${protocol}`; render(); });
+      protocolLabel.append(select); settings.append(protocolLabel);
+      if (profile.level === 'heavy' || profile.level === 'extended') {
+        const label = node('label'), extra = node('input'); extra.type = 'checkbox';
+        extra.checked = profile.level === 'extended'; extra.disabled = busy || active();
+        extra.addEventListener('change', () => { mode = `agent_${extra.checked ? 'extended' : 'heavy'}_${protocol}`; render(); });
+        label.append(extra, node('span', '增加 128K 上下文（3 轮）')); settings.append(label);
+      }
+      settings.append(node('p', profile.level === 'light' ? '4K 初查 → 16K 读代码、查日志、生成代码。'
+        : profile.level === 'gradient' ? 'Responses API · high 推理。依次测 8K、16K、32K、64K、96K、128K、160K；每次请求复用同一 8K 前缀与会话键。实际输入量和缓存命中以接口用量为准。'
+          : '4K–64K 阶梯、连续追问、长输出、六轮边界修复。仅修复任务遇临时故障可重试一次。', 'capacity-note'),
+      node('p', '仅支持 API 站点。模拟协议，不启动客户端，不读取本机代码。', 'capacity-note'));
+      controls.append(settings);
+    }
+    controls.append(actions);
     if (sites.length) {
       controls.append(renderSelection());
       filterModels(controls);
@@ -206,13 +367,14 @@
     }
     const concurrencyLabel = node('label', '并发数', 'capacity-concurrency');
     const concurrencyInput = node('input'); concurrencyInput.type = 'number';
-    concurrencyInput.min = '1'; concurrencyInput.max = '200'; concurrencyInput.step = '1'; concurrencyInput.required = true;
+    concurrencyInput.min = '1'; concurrencyInput.max = profile ? '4' : '200'; concurrencyInput.step = '1'; concurrencyInput.required = true;
     concurrencyInput.value = concurrencyByMode[mode]; concurrencyInput.setAttribute('aria-label', '测试并发数');
     concurrencyInput.disabled = busy || active();
     // 输入期间不重绘，允许暂时清空再输入；运行中使用服务端快照，避免显示错误预算。
     concurrencyInput.addEventListener('input', () => { concurrencyByMode[mode] = concurrencyInput.value; });
     concurrencyLabel.append(concurrencyInput); controls.append(concurrencyLabel, runActions);
-    controls.append(node('p', mode === 'performance' ? '单项 180 秒 · 每模型 1 次' : '单项 45 秒 · 每模型 1 次', 'capacity-budget'));
+    controls.append(node('p', profile ? budget(profile.level) : mode === 'performance' ? '单项 180 秒 · 每模型 1 次' : '单项 45 秒 · 每模型 1 次', 'capacity-budget'));
+    if (hasBuiltin) { controls.append(node('p', '已选官方登录态。请取消勾选该渠道，或切换到输出测速。', 'capacity-note')); }
     if (catalogBusy) { controls.append(node('p', '正在加载站点模型…', 'capacity-note')); }
     if (batchLoading) { controls.append(node('p', '正在加载全部站点…', 'capacity-note')); }
     if (catalogError) {
@@ -227,10 +389,12 @@
     const done = state.rows.filter(row => !['queued', 'running'].includes(row.status)).length;
     const failed = state.rows.some(row => ['failed', 'cancelled'].includes(row.status));
     const performanceRun = state.mode === 'performance';
-    let text = mode === 'performance' ? '每模型 1 次长输出 · 600–800 英文词 · 每条最多 180 秒'
+    let text = profile ? profile.title : mode === 'performance' ? '每模型 1 次长输出 · 600–800 英文词 · 每条最多 180 秒'
       : '每模型 1 条短请求 · 每条最多 45 秒';
     if (state.status !== 'idle') {
-      if (performanceRun) {
+      if (agentRun) {
+        text = active() ? '测试中' : state.status === 'cancelled' ? '测试已停止' : failed ? '部分轨迹未通过' : '全部轨迹通过';
+      } else if (performanceRun) {
         text = active() ? '测速进行中' : state.status === 'cancelled' ? '测速已停止'
           : failed ? '测速结束，部分请求未成功' : '测速完成';
         if (count) { text += ' · 发现容量不足：' + count + ' 个模型'; }
@@ -245,12 +409,12 @@
           + ' · 排队 ' + state.rows.filter(row => row.status === 'queued').length;
       }
       text = (state.site ? state.site + ' · ' : state.sites?.length ? state.sites.length + ' 个站点 · ' : '')
-        + (performanceRun ? '输出测速 · ' : '容量检测 · ') + text;
+        + (agentRun ? agentRun.title + ' · ' : performanceRun ? '输出测速 · ' : '容量检测 · ') + text;
       if (state.started_at) { text += ' · ' + new Date(state.started_at * 1000).toLocaleString(); }
     }
     const resultHeading = node('div', null, 'capacity-results-heading'); resultHeading.append(node('h3', '测试结果'));
     const sort = node('select'); sort.setAttribute('aria-label', '结果排序');
-    for (const [value, title] of [['original', '测试顺序'], ['speed', '吞吐从高到低'], ['latency', '首字从快到慢']]) {
+    for (const [value, title] of [['original', '测试顺序'], ['speed', 'Token/s 从高到低'], ['latency', '首字从快到慢']]) {
       const option = node('option', title); option.value = value; sort.append(option);
     }
     sort.value = resultSort; sort.disabled = !state.rows.length;
@@ -264,7 +428,7 @@
       const strip = node('div', null, 'capacity-overview');
       for (const [title, value, tone] of [
         ['已完成', done + ' / ' + state.rows.length, ''],
-        ['请求成功', state.rows.filter(row => row.status === 'success').length, 'positive'],
+        [agentRun ? '轨迹通过' : '请求成功', state.rows.filter(row => row.status === 'success').length, 'positive'],
         ['失败 / 停止', state.rows.filter(row => ['failed', 'cancelled'].includes(row.status)).length, failed ? 'negative' : '']
       ]) {
         const metric = node('div', null, tone); metric.append(node('span', title), node('strong', String(value))); strip.append(metric);
@@ -273,8 +437,11 @@
       const progress = node('progress'); progress.max = state.rows.length; progress.value = done;
       progress.setAttribute('aria-label', '批量测试进度'); results.append(progress);
       const columns = node('div', null, 'capacity-columns');
-      for (const title of ['站点 / 模型', '端到端吞吐', '首字延迟', '状态']) { columns.append(node('span', title)); }
+      for (const title of ['站点 / 模型', agentRun ? 'Token/s（P50）' : '端到端吞吐', agentRun ? '首字延迟（P50）' : '首字延迟', '状态']) { columns.append(node('span', title)); }
       results.append(columns);
+      if (agentRun) {
+        results.append(node('p', '只统计成功的代码输出轮次。首字从发请求到首段正文；Token/s 为上游输出 token ÷ 整轮响应耗时，输出用量可能包含推理 token。', 'capacity-note'));
+      }
     } else {
       const empty = node('div', null, 'capacity-empty'); const symbol = window.BenchUI?.icon('chart-no-axes-combined');
       if (symbol) { empty.append(symbol); }
@@ -301,26 +468,31 @@
       item.dataset.model = targetKey(row.site || state.site, row.model); item.open = expanded.has(item.dataset.model);
       const head = node('summary');
       const metrics = row.metrics || {};
-      const resultLabel = performanceRun && row.status === 'success' && !row.capacity_detected
+      const resultLabel = agentRun ? ({ success: '通过', failed: '未通过', cancelled: '已停止', running: '测试中', queued: '排队中' })[row.status]
+        : performanceRun && row.status === 'success' && !row.capacity_detected
         ? metrics.sample_short ? '输出过短 · 未计算速度' : '请求成功' : label(row);
       const identity = node('span', null, 'capacity-identity');
       identity.append(node('strong', row.model), node('small', row.site || state.site || 'OpenAI 官方'));
       const throughput = node('span', null, 'capacity-throughput');
       if (metrics.end_to_end_tokens_per_second != null) {
         const speed = node('strong', metrics.end_to_end_tokens_per_second.toFixed(2) + ' tokens/s', 'capacity-speed');
-        speed.title = '端到端输出吞吐，包含等待、思考及渠道启动耗时'; throughput.append(speed);
+        speed.title = agentRun ? '成功代码输出轮次的端到端 Token/s 中位数' : '端到端输出吞吐，包含等待、思考及渠道启动耗时';
+        throughput.append(speed);
         const track = node('span', null, 'capacity-bar'); const fill = node('span');
         fill.style.width = Math.min(100, Math.max(0, metrics.end_to_end_tokens_per_second / maxSpeed * 100)) + '%';
         track.append(fill); throughput.append(track);
       } else { throughput.append(node('span', '—', 'capacity-unknown')); }
       // 在途时即可显示实测首字；旧版完整消息事件不能作为首字时间补入。
-      const firstText = metrics.ttft_seconds ?? (row.status === 'running' && row.output_observation?.kind === 'text_delta'
+      const firstText = metrics.ttft_seconds ?? (!agentRun && row.status === 'running' && row.output_observation?.kind === 'text_delta'
         ? row.output_observation.elapsed_seconds : null);
       const latency = node('span', firstText != null ? firstText.toFixed(2) + 's' : '—', 'capacity-latency');
       latency.setAttribute('aria-label', '首字延迟');
       const status = node('span', null, 'capacity-row-state');
       const badge = node('span', resultLabel, 'capacity-badge'); badge.dataset.status = row.capacity_detected ? 'capacity' : row.status;
       status.append(badge);
+      if (agentRun && metrics.expected != null) {
+        status.append(node('small', metrics.current || `通过 ${metrics.passed}/${metrics.expected}`));
+      }
       if (row.duration_seconds != null) { status.append(node('small', row.duration_seconds.toFixed(1) + 's')); }
       else if (row.status === 'running' && row.started_at) {
         status.append(node('small', '已等待 ' + Math.max(0, Date.now() / 1000 - row.started_at).toFixed(0) + 's'));
@@ -344,7 +516,7 @@
       for (const [title, key, unit] of [
         ['输入 token', 'input_tokens', ''], ['输出 token', 'output_tokens', ''],
         ['推理 token', 'reasoning_tokens', ''], ['缓存输入 token', 'cached_input_tokens', ''],
-        ['首字延迟', 'ttft_seconds', 's'], ['响应完成', 'response_seconds', 's'], ['首条完整消息', 'first_message_seconds', 's'],
+        [agentRun ? '动作 P50' : '首字延迟', agentRun ? 'action_seconds' : 'ttft_seconds', 's'], ['响应完成', 'response_seconds', 's'], ['首条完整消息', 'first_message_seconds', 's'],
         ['总耗时', 'total_seconds', 's']
       ]) {
         if (metrics[key] == null) { continue; }
@@ -352,6 +524,7 @@
         metricList.append(pair);
       }
       if (metricList.childNodes.length) { item.append(metricList); }
+      if (agentRun && metrics.samples) { item.append(trajectory(metrics, { model: row.model, wire: agentRun.wire })); }
       if (performanceRun && row.status === 'success') {
         item.append(node('p', '端到端吞吐 = 上游输出 token ÷ 响应完成耗时；包含等待和思考，输出用量可能包含推理 token。', 'capacity-note'));
         if (row.transport === 'codex-cli' || (!row.transport && metrics.ttft_seconds == null)) {
@@ -397,7 +570,9 @@
         document.dispatchEvent(new CustomEvent('performance-result'));
       }
       // 重载页面或重复提交时服从服务端在途模式，不能把短请求显示成长输出测速。
-      if (state.mode) { mode = state.mode; }
+      if (state.mode && (active() || body !== undefined || !sites.length)) {
+        mode = state.mode; protocol = profiles[mode]?.wire || protocol;
+      }
       if (active() && Number.isInteger(state.concurrency)) { concurrencyByMode[mode] = state.concurrency; }
       if (active() && sites.length) {
         targets.clear();
@@ -457,6 +632,7 @@
     const failures = [];
     try {
       const results = await Promise.all(sites.map(async site => {
+        if (profiles[mode] && site.builtin) { return null; }
         try {
           const response = await fetch('/api/models?site=' + encodeURIComponent(site.name), { cache: 'no-store' });
           const data = await response.json();
@@ -482,7 +658,7 @@
     if (!container || pageLoading) { return; }
     pageLoading = true;
     if (!host?.isConnected) {
-      mode = 'performance'; host = node('section', null, 'capacity-check'); container.append(host);
+      mode = 'agent_light_responses'; host = node('section', null, 'capacity-check'); container.append(host);
     }
     catalogBusy = true; render();
     try {
@@ -497,7 +673,8 @@
       // 在途请求的站点不能被 UI 选择覆盖，已结束结果则仍允许切换下一站点。
       if (active() && state.site) { siteSelected = state.site; }
       if (!sites.some(site => site.name === siteSelected)) {
-        siteSelected = sites.some(site => site.name === state.site) ? state.site : sites[0]?.name || '';
+        const preferred = sites.filter(site => !profiles[mode] || !site.builtin);
+        siteSelected = preferred.some(site => site.name === state.site) ? state.site : preferred[0]?.name || sites[0]?.name || '';
       }
       if (siteSelected) { await loadModels(); }
       else { catalogError = '尚未配置站点，请先添加站点或登录官方账号。'; }

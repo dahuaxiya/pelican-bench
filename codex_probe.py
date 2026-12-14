@@ -1,4 +1,4 @@
-"""各站点的容量检测和长输出测速；独立于能力排行榜，不追加应用层重试。"""
+"""容量、长输出和多轮编程测速。基础测速不重试，编程任务独立记录每次尝试。"""
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import math
@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 
+import agent_probe
 import codex_channel
 import codex_stream
 import config
@@ -26,6 +27,7 @@ PERFORMANCE_PROMPT = (
     "read files, ask questions, or include a preamble about this request."
 )
 MODES = {
+    **agent_probe.PROFILES,
     "capacity": {"prompt": PROMPT, "timeout": TIMEOUT, "concurrency": CONCURRENCY},
     "performance": {"prompt": PERFORMANCE_PROMPT, "timeout": 180, "concurrency": 32},
 }
@@ -224,7 +226,7 @@ class Probe:
 
         Args:
             targets: 非空列表，每项只允许 site 和 model；model 可为 all。
-            mode: capacity 使用短请求；performance 使用长输出测速。
+            mode: capacity 使用短请求；performance 使用长输出；编程模式绑定档位与协议。
             concurrency: 本轮最大同时请求数，1 到 200；省略时容量检测用 2，测速用 32。
         Returns:
             已验证的批次快照；任一目标非法时不启动任何推理请求。
@@ -233,7 +235,7 @@ class Probe:
             if self.busy():
                 return self.snapshot()
         if not isinstance(mode, str) or mode not in MODES:
-            raise ValueError("请选择容量检测或输出测速")
+            raise ValueError("请选择支持的测试模式")
         if concurrency is None:
             concurrency = MODES[mode]["concurrency"]
         # bool 也是 Python int 的子类，必须排除；在查目录或消费额度前拒绝非法预算。
@@ -241,11 +243,19 @@ class Probe:
             raise ValueError("并发数必须是 1 到 200 的整数")
         if not isinstance(targets, list) or not targets:
             raise ValueError("请至少选择一个站点模型")
+        # 编程模式每个目标有多轮请求，不允许目录扩容悄悄增加预算。
+        agent = mode in agent_probe.PROFILES
+        if agent and concurrency > 4:
+            raise ValueError("编程测试最多同时运行 4 个模型")
         # 先校验所有条目的结构，再查询目录；不允许某项传入新的地址、密钥或提示词。
         for target in targets:
             if (not isinstance(target, dict) or set(target) != {"site", "model"}
                     or any(not isinstance(target[key], str) or not target[key] for key in ("site", "model"))):
                 raise ValueError("每个测试项只接受已配置的站点名和模型名")
+            if agent and target["model"] == "all":
+                raise ValueError("编程测试请明确选择模型，不能使用 all")
+            if agent and any(target["site"] == channel.SITE for channel in official_channels.adapters()):
+                raise ValueError("编程测试需要支持原生工具调用的 API 站点，不支持官方登录态；请改用输出测速")
         catalogs, selected = {}, {}
         for target in targets:
             name, model = target["site"], target["model"]
@@ -306,7 +316,7 @@ class Probe:
                 self._save()
 
     def _one(self, row):
-        """执行一次固定预算请求，回写诊断与指标；取消或失败不产生吞吐。
+        """执行一个站点模型的完整预算，取消或失败不产生基础测速吞吐。
 
         Args:
             row: 本轮共享的模型状态，只能持锁修改。
@@ -335,10 +345,27 @@ class Probe:
             with self.lock:
                 row["output_observation"] = event
 
+        def progress(metrics):
+            """在轮次间持久化已完成步骤，取消或重启后仍能查看部分耗时。
+
+            @param metrics 本模型的独立脱敏快照，不含请求内容
+            """
+            with self.lock:
+                row["metrics"] = metrics
+                if "current" not in metrics:
+                    self._save()
+
         try:
             # 同名模型可能来自不同站点，凭据必须按该行站点获取，不能使用全局当前站点。
             connection = self.connections[row["site"]]
             channel = official_channels.adapter(connection["base_url"])
+            if mode in agent_probe.PROFILES:
+                status, reason, metrics = agent_probe.run(connection, row["model"], mode, self.data["id"],
+                                                         self.stop, progress)
+                with self.lock:
+                    row.update(status=status, reason=reason, metrics=metrics, transport=options["protocol"])
+                # 原有长文本的长度门槛和成功条件不适用于只有工具调用的响应。
+                return
             if channel is codex_channel:
                 complete = codex_stream.complete if mode == "performance" else channel.complete
                 response = complete(row["model"], options["prompt"], options["timeout"], self.stop,

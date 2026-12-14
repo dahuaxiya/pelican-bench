@@ -52,6 +52,11 @@
 .capacity-check select { max-width: 100%; min-width: 0; }
 .capacity-site select { width: 100%; }
 .capacity-modes { display: flex; padding: 3px; gap: 2px; border-radius: 7px; background: var(--page-inset); }
+.capacity-modes:has(button:nth-child(3)) { display: grid; grid-template-columns: 1fr 1fr; }
+.agent-settings { display: grid; gap: 8px; font-size: 12px; }
+.agent-settings select { display: block; margin-top: 6px; width: 100%; }
+.agent-steps { white-space: nowrap; }
+.capacity-result .performance-table-wrap { max-width: 100%; padding-bottom: 12px; }
 .capacity-modes button { flex: 1; min-height: 32px; border: 0; background: transparent; color: var(--page-secondary); }
 .capacity-modes button[aria-pressed="true"] { color: var(--page-text); background: var(--page-surface); box-shadow: 0 1px 4px #00000014; }
 .capacity-modes button:hover:not(:disabled) { border: 0; }

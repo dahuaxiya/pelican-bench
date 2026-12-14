@@ -25,6 +25,25 @@ class FakeClient:
 class CliTests(unittest.TestCase):
     """检查网页与 CLI 共享协议的边界，以及机器可读输出。"""
 
+    def test_agent_budget(self):
+        """只有显式选择编程档位才发送多轮模式，拒绝不确定的全选预算。"""
+        args = cli.parser().parse_args(["test", "performance", "--agent", "heavy", "--protocol", "messages",
+                                        "--target", "fake", "model", "--no-wait"])
+        client = FakeClient([{"id": "a" * 32}])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.execute(args, client), 0)
+        self.assertEqual(client.calls[0][1]["mode"], "agent_heavy_messages")
+        args.all_models = True
+        with self.assertRaises(ValueError):
+            cli.execute(args, client)
+
+    def test_gradient_requires_responses(self):
+        """梯度固定走 Responses，禁止 CLI 将它切换到其他协议。"""
+        args = cli.parser().parse_args(["test", "performance", "--agent", "gradient", "--protocol", "chat",
+                                        "--target", "fake", "model", "--no-wait"])
+        with self.assertRaisesRegex(ValueError, "Responses API"):
+            cli.execute(args, FakeClient([]))
+
     def test_benchmark_routes_and_budgets(self):
         """五类测评都提交正确 API；IQ 请求超时字段转换，不覆盖用户预算。"""
         routes = {"performance": "/api/probe", "capacity": "/api/probe", "svg": "/api/run",

@@ -30,7 +30,7 @@ pelican-bench --data-dir ./my-bench-data
 也保留 npm 安装入口，需要 Node.js 20+ 和 Python 3.10+。npm 注册表尚未发布，请使用 GitHub Release 提供的安装包：
 
 ```sh
-npm install -g https://github.com/dahuaxiya/pelican-bench/releases/download/v0.7.0/pelican-bench-0.7.0.tgz
+npm install -g https://github.com/dahuaxiya/pelican-bench/releases/download/v0.8.0/pelican-bench-0.8.0.tgz
 pelican-bench
 ```
 
@@ -109,6 +109,35 @@ pelican-bench test iq --help
 ~~~
 
 SVG 目前不支持单独取消，等待完成后再 stop。网页与 CLI 共用历史；--json 的标准输出只包含 JSON，进度写到 stderr。退出码：0 为命令成功；1 为连接或操作失败；2 为参数错误；3 为测评、取消或复核未完整成功；4 为等待超时；130 为用户中断等待。模型答错、工程题未修复属于测评结果，不会仅因此返回非零码。
+
+## 编程 Agent 测试
+
+进入「性能测评 → 运行测试」，选择 API 站点、模型和协议。协议按配置的 API 根地址追加 `/responses`、`/messages` 或 `/chat/completions`，不自动降级。官方登录态仍使用原有输出测速。
+
+| 档位 | 每模型负载 | 计划输入（估算） | 最多请求 |
+| --- | --- | ---: | ---: |
+| 轻度 | 4K 初查、16K 读代码、查日志、生成代码 | 52K | 4 |
+| 重度 | 4K / 16K / 32K / 64K 各 3 次、5 轮追问、3 次代码生成、6 轮边界修复 | 652K | 32 |
+| 重度勾选 128K | 再加 3 次 128K | 1,036K | 35 |
+| 输入梯度 | 8K / 16K / 32K / 64K / 96K / 128K / 160K，各 1 次 | 约 504K | 7 |
+
+每个模型串行执行，默认同时测 1 个模型，最多 4 个。每次请求限时 180 秒。只有边界修复允许对临时错误重试一次，等待也算在总耗时里。K 档按合成代码长度估算，不含工具模板、历史增量、重试和输出；实际用量看上游返回，未返回的字段显示为未知。请确认模型支持相应上下文长度并预留输出空间。
+
+```sh
+pelican-bench test performance --agent light --protocol responses --site my-api --model my-model
+pelican-bench test performance --agent heavy --protocol messages --site my-api --model my-model
+pelican-bench test performance --agent gradient --site my-api --model my-model
+```
+
+`--protocol` 还支持 `chat`；`--agent extended` 开启 128K。不传 `--agent` 时保持原有单次输出测速。输入梯度固定使用 Responses API 和 high 推理：所有档位沿用相同的 8K 合成前缀和稳定会话缓存键，再追加不同长度的上下文；每档独立请求以便比较首字和响应吞吐。上游是否实际命中缓存，以返回的缓存读取 token 为准。
+
+结果主表和「成绩对比 → 测试类型」显示代码输出轮次的首字延迟和 Token/s 中位数。Token/s 按上游输出用量除以整轮响应耗时，可能包含推理 token；工具轮次不计入，缺少用量时不估算。对比分档位、协议、并发；部分失败的轨迹仍可显示其已成功轮次的速度，但失败仍计入通过率分母。通过耗时只统计完整成功的轨迹，满 20 次才显示 P95。展开明细可查看工具动作延迟；仅观察到缓存读取用量才能判断缓存命中。
+
+测试不启动 Codex 或 Claude Code，不读取实际仓库或会话。工具只操作合成 Java 示例，边界测试验证选定的比较运算符，最终文本只检查代码与测试标记，不执行模型生成的代码。每轮独立建立 HTTP 流，不能代表客户端连接复用、真实工具执行和完整项目修复耗时。
+
+## 模型指纹库
+
+Pelican 后端每次启动时在后台检查一次 [Dubias](https://github.com/Ikaleio/dubias) 指纹参考库。服务先用本地版本启动；有兼容的新版才下载，校验通过后保存在用户数据目录的 `fingerprint-library/`。失败仍使用原库；已经打开的模型指纹页面刷新后才会读取新版。网页刷新不会检查上游，运行期间也不轮询。更新不读取模型凭据或发起推理请求。
 
 ## VPN 节点测速
 

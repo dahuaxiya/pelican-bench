@@ -159,6 +159,21 @@ def emit(value, as_json=False):
             print("切换后核对: " + json.dumps(application.get("restoration"), ensure_ascii=False))
             if application.get("failure"):
                 print(application["failure"])
+    elif "rows" in value and str(value.get("mode", "")).startswith("agent_"):
+        print("站点 / 模型\t状态\t端到端 token/s P50\t首字延迟 P50\t通过步骤\t轨迹耗时\t重试")
+        for row in value["rows"]:
+            metrics = row.get("metrics") or {}
+            print(f'{row.get("site", "")} / {row["model"]}\t{row["status"]}\t'
+                  f'{_metric(metrics.get("end_to_end_tokens_per_second"))}\t{_metric(metrics.get("ttft_seconds"), "s")}\t'
+                  f'{metrics.get("passed", 0)}/{metrics.get("expected", "-")}\t{_metric(metrics.get("total_seconds"), "s")}\t'
+                  f'{metrics.get("retries", 0)}')
+            if row.get("reason"):
+                print("  " + row["reason"])
+            if value.get("mode") == "agent_gradient_responses":
+                for point in metrics.get("gradient", []):
+                    print(f'  {point["size"]}K\t首字 {_metric(point.get("ttft_seconds"), "s")}\t'
+                          f'Token/s {_metric(point.get("end_to_end_tokens_per_second"))}\t'
+                          f'缓存读取 {point.get("cached_input_tokens", "-")}')
     elif "rows" in value:
         print("站点 / 模型\t状态\t端到端 token/s\t首字延迟 (TTFT)\t容量信号")
         for row in value["rows"]:
@@ -188,7 +203,10 @@ def emit(value, as_json=False):
 
 
 def parser():
-    """统一两个发行入口的帮助及参数；旧版省略 start 的调用继续有效。"""
+    """统一两个发行入口的参数，默认测速仍为单次长输出，不隐式增加用量。
+
+    @return 包含可选编程档位的命令行解析器
+    """
     root = argparse.ArgumentParser(prog="pelican-bench", description="本机模型测评：网页与 CLI 共用配置和历史",
         epilog="全局选项：--data-dir PATH；npm 还支持 --python PATH。用 <command> --help 查看参数。")
     commands = root.add_subparsers(dest="command", required=True)
@@ -244,6 +262,11 @@ def parser():
         test.add_argument("--wait-timeout", type=int, default=0, help="只限制 CLI 等待，0 为不限；超时不取消任务")
         if kind in ("performance", "capacity", "iq"):
             test.add_argument("--concurrency", type=int, choices=range(1, 201), metavar="1..200")
+        if kind == "performance":
+            test.add_argument("--agent", choices=("light", "heavy", "extended", "gradient"),
+                              help="编程测试：轻度、重度、128K 重度，或 Responses 输入梯度 8K–160K")
+            test.add_argument("--protocol", choices=("responses", "messages", "chat"),
+                              help="编程模式的原生 API 协议，默认 responses")
         if kind in ("iq", "engineering"):
             test.add_argument("--suite", default="bbeh-smoke" if kind == "iq" else "smoke")
             test.add_argument("--repeats", type=int)
@@ -424,10 +447,11 @@ def wait_result(client, kind, run_id, timeout=0, full=False):
             if kind == "network" and data.get("application"):
                 application = data["application"]
                 text += f'  切换 {application["target"]} {application["status"]} {application["phase"]}'
-            if text != last:
-                print(text, file=sys.stderr, flush=True)
-                last = text
-            if kind in ("performance", "capacity"):
+            if str(data.get("mode", "")).startswith("agent_"):
+                # 编程模式的正文首字是多轮中位数，不能用普通模式的单轮事件提示。
+                text += "".join(f'  {row["model"]}: {row["metrics"]["current"]}' for row in rows
+                                if (row.get("metrics") or {}).get("current"))
+            elif kind in ("performance", "capacity"):
                 for row in rows:
                     key = (row.get("site", ""), row.get("model", ""))
                     first_text = _first_text_seconds(row)
@@ -436,6 +460,9 @@ def wait_result(client, kind, run_id, timeout=0, full=False):
                         print(f'  {key[0]} / {key[1]}  首字延迟 (TTFT): {_metric(first_text, "s")}',
                               file=sys.stderr, flush=True)
                         first_text_reported.add(key)
+            if text != last:
+                print(text, file=sys.stderr, flush=True)
+                last = text
             if not pending(kind, data):
                 return data, result_exit(kind, data)
             if kind == "iq" and data.get("status") == "completed" and not review:
@@ -548,11 +575,20 @@ def execute(args, client):
         if command == "retry":
             data = client.request("/api/iq/retry", {"run_id": args.run_id, "request_id": uuid.uuid4().hex})
         else:
+            if args.kind == "performance":
+                if args.protocol and not args.agent:
+                    raise ValueError("--protocol 仅适用于 --agent 编程测试")
+                if args.agent == "gradient" and args.protocol not in (None, "responses"):
+                    raise ValueError("输入梯度固定使用 Responses API")
+                if args.agent and args.all_models:
+                    raise ValueError("编程测试请逐个指定模型，避免意外消耗额度")
             choices = select_targets(args, client)
             body = {"tasks": choices}
             if args.kind in ("performance", "capacity"):
                 endpoint = "/api/probe"
                 body = {"targets": choices, "mode": args.kind, "require_new": True}
+                if args.kind == "performance" and args.agent:
+                    body["mode"] = f'agent_{args.agent}_{args.protocol or "responses"}'
             elif args.kind == "svg":
                 endpoint = "/api/run"
             else:

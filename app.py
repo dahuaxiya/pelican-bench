@@ -30,6 +30,8 @@ from urllib.parse import parse_qs, urlparse
 import bench
 import config
 import site_directory
+import fingerprint
+import fingerprint_library
 import llm
 import iq
 import iq_tasks
@@ -82,7 +84,7 @@ def _model_catalog(site, refresh=False):
 
 def _evaluation_busy():
     """检查在途评测与监测，避免账号切换或节点切换干扰已发出的请求。"""
-    if (codex_probe.manager.busy() or network_probe.manager.busy()
+    if (fingerprint.busy() or codex_probe.manager.busy() or network_probe.manager.busy()
             or availability.manager.busy() or health_check.manager.busy()):
         return True
     with iq._LOCK:
@@ -197,6 +199,18 @@ class Handler(BaseHTTPRequestHandler):
                 # CLI 复用已有实例前核对随机标识；此接口不触发账号检查或模型请求。
                 self._json({"application": "pelican-bench",
                             "instance": getattr(self.server, "instance_id", None)})
+            elif path == '/api/fingerprint':
+                self._json({'run': fingerprint.status()})
+            elif path == '/api/fingerprint/library':
+                self._json(fingerprint_library.active())
+            elif path.startswith('/api/fingerprint/detector/'):
+                detector = fingerprint_library.detector_path(path[len('/api/fingerprint/detector/'):])
+                if detector and detector.is_file():
+                    self._serve_public_file(detector)
+                else:
+                    self._json({"error": "not found"}, 404)
+            elif path == '/api/fingerprint/board':
+                self._json({'records': fingerprint.board()})
             elif path == "/api/site-directory":
                 self._json(site_directory.snapshot(config.load(include_official=False, include_disabled=True)))
             elif path == "/api/config":
@@ -242,6 +256,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(codex_probe.manager.archive.listing(
                     view=path.rsplit("/", 1)[1], site=(query.get("site") or [""])[0],
                     model=(query.get("model") or [""])[0], concurrency=(query.get("concurrency") or [""])[0],
+                    profile=(query.get("profile") or [""])[0],
+                    days=(query.get("days") or [""])[0],
                     sort=(query.get("sort") or ["speed"])[0], page=(query.get("page") or [1])[0],
                     page_size=(query.get("page_size") or [20])[0]))
             elif path.startswith("/api/probe/history/"):
@@ -251,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(kimi_channel.manager.status())
             elif path == "/api/iq/suites":
                 self._json({"suites": [iq_tasks.manifest(name) for name in
-                                      ("bbeh-smoke", "bbeh-mini", "arc-smoke", "arc-agi-2", "quick", "full")]})
+                                      ("bbeh-smoke", "bbeh-mini", "arc-smoke", "arc-agi-2", "candy", "quick", "full")]})
             elif path == "/api/swe/environment":
                 self._json(swe.environment(refresh=query.get("refresh") == ["1"]))
             elif path == "/api/swe/runs":
@@ -321,7 +337,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(self.server, "stopping", False):
                 self._json({"error": "服务正在停止，不再接受操作"}, 503)
                 return
-            if path in ("/api/run", "/api/config", "/api/site-directory", "/api/probe", "/api/probe/cancel", "/api/cli/site", "/api/runtime/stop") or path.startswith(("/api/chatgpt/", "/api/kimi/", "/api/network/", "/api/availability/", "/api/health-check/")):
+            if path in ("/api/run", "/api/config", "/api/site-directory", "/api/probe", "/api/probe/cancel", "/api/cli/site", "/api/runtime/stop") or path.startswith(("/api/chatgpt/", "/api/kimi/", "/api/network/", "/api/availability/", "/api/health-check/", "/api/fingerprint/")):
                 # SVG 与设置同样可触发账号用量或改变路由，不能允许第三方网页借本机登录态代发。
                 origin = self.headers.get("Origin")
                 if origin and origin != "http://" + self.headers.get("Host", ""):
@@ -332,13 +348,20 @@ class Handler(BaseHTTPRequestHandler):
                     return
             # A node benchmark temporarily changes shared networking. This check is
             # inside the creation lock, so no new evaluation can slip past it.
-            network_conflicts = {"/api/run", "/api/probe", "/api/chatgpt/probe", "/api/iq/run",
+            network_conflicts = {"/api/fingerprint/start", "/api/run", "/api/probe", "/api/chatgpt/probe", "/api/iq/run",
                                  "/api/iq/retry", "/api/iq/review", "/api/iq/review-run", "/api/iq/review-retry", "/api/swe/run"}
             if path in network_conflicts and network_probe.manager.busy():
                 self._json({"error": "节点测速或切换正在进行，请等待结束后再开始评测"}, 409)
                 return
             if path in network_conflicts and health_check.manager.busy():
                 self._json({"error": "健康检查正在进行，请等待结束，避免并发请求影响结果"}, 409)
+                return
+            if path == '/api/fingerprint/start':
+                self._json(fingerprint.start(self._read_json()), 202)
+                return
+            if path == '/api/fingerprint/cancel':
+                fingerprint.cancel(self._read_json().get('id'))
+                self._json({'run': fingerprint.status()})
                 return
             if path.startswith("/api/health-check/"):
                 self._api_health_check(path)
@@ -573,6 +596,10 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.commonpath([target, root]) != root or not os.path.isfile(target):
             self._json({"error": "not found"}, 404)
             return
+        self._serve_public_file(target)
+
+    def _serve_public_file(self, target) -> None:
+        """发送已由路由验证的公开文件；不接受客户端指定的磁盘路径。"""
         ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
         with open(target, "rb") as fh:
             body = fh.read()
@@ -793,6 +820,7 @@ def main(argv=None, on_listening=None, instance_id=None, control_token=None) -> 
     url = f"http://127.0.0.1:{server.server_port}/"
     if on_listening:
         on_listening(url)
+    fingerprint_library.check_on_startup()
     print(f"起来了：{url}（Ctrl+C 停）")
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
